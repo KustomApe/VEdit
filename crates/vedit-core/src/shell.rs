@@ -1,0 +1,143 @@
+//! コマンドの実行と、Git・公開の手順。
+
+use std::path::Path;
+use std::process::Stdio;
+
+use anyhow::{Context, Result};
+use tokio::io::{AsyncBufReadExt, AsyncRead, BufReader};
+use tokio::process::Command;
+use tokio::sync::mpsc;
+
+#[derive(Debug, Clone)]
+pub struct ShellOutput {
+    pub status: i32,
+    pub output: String,
+}
+
+impl ShellOutput {
+    pub fn ok(&self) -> bool {
+        self.status == 0
+    }
+}
+
+/// Finder から起動したアプリは PATH が最小限なので、Homebrew と cargo の場所を足す。
+pub fn path_env() -> String {
+    let home = std::env::var("HOME").unwrap_or_default();
+    let current = std::env::var("PATH").unwrap_or_else(|_| "/usr/bin:/bin:/usr/sbin:/sbin".into());
+    format!("/opt/homebrew/bin:/opt/homebrew/sbin:/usr/local/bin:{home}/.cargo/bin:{current}")
+}
+
+/// `command` を `dir` でログインシェル (zsh -l) から実行する。
+/// 標準出力と標準エラーは混ぜて、1 行ずつ `on_line` に渡す。
+/// 戻り値の Future を捨てると (中止すると) プロセスも止める。
+pub async fn run(command: &str, dir: &Path, mut on_line: impl FnMut(String)) -> Result<ShellOutput> {
+    let mut child = Command::new("/bin/zsh")
+        .args(["-l", "-c", command])
+        .current_dir(dir)
+        .env("PATH", path_env())
+        // 端末が無いので、パスワードなどを聞かれたら止まらずに失敗させる
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("LANG", std::env::var("LANG").unwrap_or_else(|_| "ja_JP.UTF-8".into()))
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn()
+        .with_context(|| format!("{command} を実行できません"))?;
+
+    let (tx, mut rx) = mpsc::unbounded_channel();
+    forward(child.stdout.take(), tx.clone());
+    forward(child.stderr.take(), tx);
+    let mut output = String::new();
+    while let Some(line) = rx.recv().await {
+        output.push_str(&line);
+        output.push('\n');
+        on_line(line);
+    }
+    let status = child.wait().await?;
+    Ok(ShellOutput { status: status.code().unwrap_or(-1), output })
+}
+
+fn forward(r: Option<impl AsyncRead + Unpin + Send + 'static>, tx: mpsc::UnboundedSender<String>) {
+    let Some(r) = r else { return };
+    tokio::spawn(async move {
+        let mut lines = BufReader::new(r).lines();
+        while let Ok(Some(l)) = lines.next_line().await {
+            if tx.send(l).is_err() {
+                break;
+            }
+        }
+    });
+}
+
+/// シェルに渡す文字列を単一引用符で囲む。
+pub fn shell_quote(s: &str) -> String {
+    format!("'{}'", s.replace('\'', "'\\''"))
+}
+
+/// `git status --porcelain=v1 -z` の 1 件。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Change {
+    /// リポジトリのルートからのパス。
+    pub path: String,
+    /// 2 文字の状態 (例: " M", "??")。
+    pub code: String,
+}
+
+impl Change {
+    pub fn label(&self) -> &str {
+        match self.code.trim() {
+            "??" | "A" => "新規",
+            "M" | "MM" | "AM" => "変更",
+            "D" => "削除",
+            c if c.starts_with('R') => "名前変更",
+            _ => self.code.trim(),
+        }
+    }
+}
+
+pub fn parse_status(porcelain_z: &str) -> Vec<Change> {
+    let mut out = vec![];
+    let mut fields = porcelain_z.split('\0').filter(|f| !f.is_empty());
+    while let Some(f) = fields.next() {
+        if f.len() <= 3 {
+            continue;
+        }
+        let code = f[..2].to_string();
+        if code.starts_with('R') || code.starts_with('C') {
+            fields.next(); // 元の名前
+        }
+        out.push(Change { path: f[3..].to_string(), code });
+    }
+    out
+}
+
+/// コミットの対象を調べるコマンド。
+pub const STATUS_COMMAND: &str = "git status --porcelain=v1 -z -uall -- content static";
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Step {
+    pub title: String,
+    pub command: String,
+}
+
+/// 公開の手順: 選んだファイルをコミット → push → 転送。
+pub fn publish_steps(paths: &[String], message: &str, commit: bool, push: bool, deploy: Option<&str>) -> Vec<Step> {
+    let mut steps = vec![];
+    if commit && !paths.is_empty() {
+        let quoted: Vec<String> = paths.iter().map(|p| shell_quote(p)).collect();
+        let quoted = quoted.join(" ");
+        let msg = if message.trim().is_empty() { "記事を更新" } else { message };
+        steps.push(Step {
+            title: "コミットしています".into(),
+            command: format!("git add -A -- {quoted} && git commit -m {} -- {quoted}", shell_quote(msg)),
+        });
+    }
+    if push {
+        steps.push(Step { title: "push しています".into(), command: "git push origin HEAD".into() });
+    }
+    if let Some(cmd) = deploy.filter(|c| !c.trim().is_empty()) {
+        steps.push(Step { title: "サーバーへ転送しています".into(), command: cmd.into() });
+    }
+    steps
+}

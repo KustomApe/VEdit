@@ -1,0 +1,887 @@
+//! 画面: 一覧・本文の欄・プレビュー・情報欄・各種のシート。
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::OnceLock;
+
+use base64_lite::decode as b64decode;
+use dioxus::desktop::tao::event::{Event, WindowEvent};
+use dioxus::desktop::{use_muda_event_handler, use_wry_event_handler};
+use dioxus::prelude::*;
+use serde::Deserialize;
+use vedit_core::post::{display_date, now_string, parse_date};
+use vedit_core::repo::{slug_is_valid, suggest_slug};
+use vedit_core::shell::{self, Change};
+use vedit_core::{PostDocument, PostKind, preview};
+
+use crate::state::{AppState, BuildState, Modal, Phase, PreviewMode, Publisher, SharedRoots, encode_path};
+
+pub static ROOTS: OnceLock<SharedRoots> = OnceLock::new();
+
+#[component]
+pub fn App() -> Element {
+    let state = use_context_provider(|| AppState::new(ROOTS.get().cloned().unwrap_or_default()));
+    use_hook(move || state.start());
+
+    // メニュー
+    use_muda_event_handler(move |e| match e.id.0.as_str() {
+        "new" if state.repo.peek().is_some() => state.modal.clone().set(Modal::NewPost),
+        "open" => state.choose_repo(),
+        "save" => state.save(),
+        "publish" if state.repo.peek().is_some() => {
+            state.save_if_needed();
+            state.modal.clone().set(Modal::Publish);
+        }
+        "settings" => state.modal.clone().set(Modal::Settings),
+        "reveal" => reveal(state),
+        "reload" => state.refresh_from_disk(),
+        "toggle-preview" => {
+            let mut s = state.settings;
+            let v = !s.peek().show_preview;
+            s.write().show_preview = v;
+            s.peek().save();
+        }
+        "toggle-inspector" => {
+            let mut s = state.settings;
+            let v = !s.peek().show_inspector;
+            s.write().show_inspector = v;
+            s.peek().save();
+        }
+        _ => {}
+    });
+
+    // アプリに戻ったら読み直し、離れたら保存する。閉じる前にも保存する。
+    use_wry_event_handler(move |event, _| {
+        if let Event::WindowEvent { event, .. } = event {
+            match event {
+                WindowEvent::Focused(true) => state.refresh_from_disk(),
+                WindowEvent::Focused(false) | WindowEvent::CloseRequested | WindowEvent::Destroyed => {
+                    state.save_if_needed()
+                }
+                _ => {}
+            }
+        }
+    });
+
+    // Finder から渡されたファイルを開く
+    use_future(move || async move {
+        loop {
+            let files: Vec<PathBuf> = std::mem::take(&mut *crate::OPENED_FILES.lock().unwrap());
+            if let Some(f) = files.iter().find(|f| f.extension().is_some_and(|e| e == "md")) {
+                state.open_file(f);
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        }
+    });
+
+    // 本文の欄に貼り付け・ドロップされた画像を受け取る
+    use_future(move || async move {
+        #[derive(Deserialize)]
+        struct Pasted {
+            name: String,
+            data: String,
+        }
+        let mut ev = document::eval(
+            "window.__veditSend = (m) => dioxus.send(m); await new Promise(() => {});",
+        );
+        while let Ok(p) = ev.recv::<Pasted>().await {
+            let Some(bytes) = b64decode(&p.data) else { continue };
+            if let Some(md) = state.import_image(&p.name, &bytes) {
+                let js = format!("window.vedit.insert({})", serde_json::to_string(&(md + "\n")).unwrap());
+                document::eval(&js);
+            }
+        }
+    });
+
+    // 編集したら少し待って保存する
+    use_effect(move || {
+        let _ = state.doc.read();
+        if state.is_dirty() {
+            state.schedule_autosave();
+        }
+    });
+
+    let has_repo = state.repo.read().is_some();
+    rsx! {
+        if has_repo {
+            div { class: "app",
+                Sidebar {}
+                Detail {}
+            }
+        } else {
+            Welcome {}
+        }
+        ErrorBanner {}
+        match *state.modal.read() {
+            Modal::NewPost => rsx! { NewPostSheet {} },
+            Modal::Publish => rsx! { PublishSheet {} },
+            Modal::Settings => rsx! { SettingsSheet {} },
+            Modal::None => rsx! {},
+        }
+    }
+}
+
+fn reveal(state: AppState) {
+    if let Some(o) = state.open.peek().as_ref() {
+        let _ = std::process::Command::new("open").arg("-R").arg(&o.path).spawn();
+    }
+}
+
+fn open_url(url: &str) {
+    let _ = std::process::Command::new("open").arg(url).spawn();
+}
+
+#[component]
+fn Welcome() -> Element {
+    let state = use_context::<AppState>();
+    rsx! {
+        div { class: "welcome",
+            div { class: "welcome-icon", "📝" }
+            h2 { "ブログのフォルダを選んでください" }
+            p { class: "muted", "site.toml と content/ のあるフォルダ (例: ~/dev/eisukenakanishi.com)" }
+            button { class: "primary large", onclick: move |_| state.choose_repo(), "フォルダを選ぶ…" }
+        }
+    }
+}
+
+#[component]
+fn ErrorBanner() -> Element {
+    let mut state = use_context::<AppState>();
+    let Some(msg) = state.error.read().clone() else { return rsx! {} };
+    rsx! {
+        div { class: "error-banner",
+            span { "⚠️ {msg}" }
+            button { onclick: move |_| state.error.set(None), "閉じる" }
+        }
+    }
+}
+
+// MARK: - 一覧
+
+#[component]
+fn Sidebar() -> Element {
+    let mut state = use_context::<AppState>();
+    let kind = *state.kind.read();
+    let q = state.search.read().trim().to_lowercase();
+    let open_path = state.open.read().as_ref().map(|o| o.path.clone());
+    let dirty = state.is_dirty();
+    let items: Vec<_> = state
+        .summaries
+        .read()
+        .iter()
+        .filter(|s| q.is_empty() || s.title.to_lowercase().contains(&q) || s.file_name().to_lowercase().contains(&q))
+        .cloned()
+        .collect();
+    let count = items.len();
+
+    rsx! {
+        aside { class: "sidebar",
+            div { class: "segmented",
+                for k in PostKind::ALL {
+                    button {
+                        class: if k == kind { "on" } else { "" },
+                        onclick: move |_| state.set_kind(k),
+                        "{k.label()}"
+                    }
+                }
+            }
+            input {
+                class: "search",
+                r#type: "search",
+                placeholder: "タイトルで検索",
+                value: "{state.search}",
+                oninput: move |e| state.search.set(e.value()),
+            }
+            ul { class: "post-list",
+                for s in items {
+                    li {
+                        key: "{s.path.display()}",
+                        class: if open_path.as_ref() == Some(&s.path) { "selected" } else { "" },
+                        onclick: {
+                            let p = s.path.clone();
+                            move |_| state.select(&p)
+                        },
+                        div { class: "row-title",
+                            if s.error.is_some() { span { class: "warn", "⚠︎ " } }
+                            {if s.title.is_empty() { s.file_name() } else { s.title.clone() }}
+                            if dirty && open_path.as_ref() == Some(&s.path) { span { class: "dot", "●" } }
+                        }
+                        div { class: "row-meta",
+                            if let Some(d) = s.date { span { "{d.format(\"%Y/%m/%d\")}" } }
+                            if s.draft { span { class: "badge-draft", "下書き" } }
+                        }
+                        if let Some(err) = &s.error { div { class: "row-error", "{err}" } }
+                    }
+                }
+            }
+            div { class: "sidebar-foot",
+                span { class: "muted", "{count} 件" }
+                button { class: "icon", title: "読み直す (⌘R)", onclick: move |_| state.refresh_from_disk(), "↻" }
+            }
+        }
+    }
+}
+
+// MARK: - 編集の画面
+
+#[component]
+fn Detail() -> Element {
+    let mut state = use_context::<AppState>();
+    let settings = state.settings.read().clone();
+    let has_doc = state.doc.read().is_some();
+    let title = state.doc.read().as_ref().map(|d| d.title.clone()).unwrap_or_default();
+    let subtitle = if state.is_dirty() {
+        "編集中".to_string()
+    } else if let Some(t) = state.last_saved.read().as_ref() {
+        format!("保存しました {t}")
+    } else {
+        String::new()
+    };
+
+    let mut toggle = move |f: fn(&mut crate::state::Settings)| {
+        f(&mut state.settings.write());
+        state.settings.peek().save();
+    };
+
+    rsx! {
+        section { class: "detail",
+            header { class: "toolbar",
+                div { class: "doc-title",
+                    span { class: "title", if has_doc { if title.is_empty() { "(タイトルなし)" } else { "{title}" } } else { "VEdit" } }
+                    span { class: "subtitle", "{subtitle}" }
+                }
+                div { class: "tools",
+                    button { title: "新しい記事 (⌘N)", onclick: move |_| state.modal.set(Modal::NewPost), "＋ 新規" }
+                    button {
+                        class: if settings.show_preview { "toggle on" } else { "toggle" },
+                        title: "プレビュー (⌥⌘P)",
+                        onclick: move |_| toggle(|s| s.show_preview = !s.show_preview),
+                        "プレビュー"
+                    }
+                    button {
+                        class: "primary",
+                        title: "Git にコミットしてサイトへ転送 (⇧⌘P)",
+                        onclick: move |_| {
+                            state.save_if_needed();
+                            state.modal.set(Modal::Publish);
+                        },
+                        "公開…"
+                    }
+                    button {
+                        class: if settings.show_inspector { "toggle on" } else { "toggle" },
+                        title: "情報欄 (⌥⌘I)",
+                        onclick: move |_| toggle(|s| s.show_inspector = !s.show_inspector),
+                        "情報"
+                    }
+                }
+            }
+            if has_doc {
+                div { class: "panes",
+                    Editor {}
+                    if settings.show_preview { PreviewPane {} }
+                    if settings.show_inspector { Inspector {} }
+                }
+            } else {
+                div { class: "empty",
+                    h3 { "記事を選んでください" }
+                    p { class: "muted", "左の一覧から選ぶか、⌘N で新しい記事を作ります。" }
+                }
+            }
+        }
+    }
+}
+
+#[component]
+fn Editor() -> Element {
+    let mut state = use_context::<AppState>();
+    let key = *state.editor_key.read();
+    // 欄を作り直すときだけ中身を渡す (打っている間は欄の中身が正。日本語入力を邪魔しない)
+    let initial = use_memo(move || {
+        let _ = state.editor_key.read();
+        state.doc.peek().as_ref().map(|d| d.body.clone()).unwrap_or_default()
+    });
+    rsx! {
+        div { class: "editor-pane",
+            textarea {
+                key: "{key}",
+                id: "editor",
+                spellcheck: "false",
+                autocomplete: "off",
+                initial_value: "{initial}",
+                oninput: move |e| {
+                    if let Some(d) = state.doc.write().as_mut() {
+                        d.body = e.value();
+                    }
+                },
+            }
+        }
+    }
+}
+
+// MARK: - プレビュー
+
+#[component]
+fn PreviewPane() -> Element {
+    let mut state = use_context::<AppState>();
+    let mode = state.settings.read().preview_mode;
+    let build = state.build_state.read().clone();
+    let generation = *state.build_generation.read();
+    let dirty = state.is_dirty();
+    let mut show_log = use_signal(|| false);
+
+    let site_src = {
+        let repo = state.repo.read().clone();
+        let open = state.open.read().clone();
+        match (repo, open) {
+            (Some(r), Some(o)) => format!("vedit-site://localhost{}?g={generation}", encode_path(&r.site_path(&o.saved, o.kind))),
+            _ => String::new(),
+        }
+    };
+
+    // 簡易プレビューの中身を送る
+    use_effect(move || {
+        if state.settings.read().preview_mode != PreviewMode::Quick {
+            return;
+        }
+        if let Some(d) = state.doc.read().as_ref() {
+            let html = preview::quick_article(d);
+            document::eval(&format!("window.vedit && window.vedit.setQuick({})", serde_json::to_string(&html).unwrap()));
+        }
+    });
+
+    let mut set_mode = move |m: PreviewMode| {
+        state.settings.write().preview_mode = m;
+        state.settings.peek().save();
+    };
+
+    rsx! {
+        div { class: "preview-pane",
+            div { class: "preview-bar",
+                div { class: "segmented small",
+                    button { class: if mode == PreviewMode::Site { "on" } else { "" }, onclick: move |_| set_mode(PreviewMode::Site), "サイトの見た目" }
+                    button { class: if mode == PreviewMode::Quick { "on" } else { "" }, onclick: move |_| set_mode(PreviewMode::Quick), "すぐ反映" }
+                }
+                if mode == PreviewMode::Site {
+                    match &build {
+                        BuildState::Building => rsx! { span { class: "muted", "生成中…" } },
+                        BuildState::Failed(_) => rsx! {
+                            button { class: "warn-button", onclick: move |_| show_log.toggle(), "⚠︎ 生成に失敗" }
+                        },
+                        _ if dirty => rsx! { span { class: "muted", "保存すると反映" } },
+                        _ => rsx! {},
+                    }
+                }
+            }
+            if mode == PreviewMode::Site {
+                if generation == 0 {
+                    div { class: "preview-wait",
+                        if let BuildState::Failed(_) = build { "サイトを生成できませんでした。" } else { "サイトを生成しています…（初回は sitegen のビルドで時間がかかります）" }
+                    }
+                } else {
+                    iframe { class: "preview-frame", src: "{site_src}" }
+                }
+            } else {
+                iframe { id: "quick", class: "preview-frame", src: "vedit-site://localhost/__quick" }
+            }
+            if show_log() {
+                if let BuildState::Failed(log) = &build {
+                    pre { class: "build-log", onclick: move |_| show_log.set(false), "{log}" }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 情報欄
+
+#[component]
+fn Inspector() -> Element {
+    let mut state = use_context::<AppState>();
+    let Some(doc) = state.doc.read().clone() else { return rsx! {} };
+    let (cats, tags) = state.terms.read().clone();
+    let open = state.open.read().clone();
+    let repo = state.repo.read().clone();
+    let live = state.live_url();
+
+    let mut edit = move |f: Box<dyn FnOnce(&mut PostDocument)>| {
+        if let Some(d) = state.doc.write().as_mut() {
+            f(d);
+        }
+    };
+
+    let date_local = parse_date(&doc.date).map(|d| d.format("%Y-%m-%dT%H:%M").to_string()).unwrap_or_default();
+    let offset = doc.date.get(19..).filter(|o| o.starts_with('+') || o.starts_with('-')).unwrap_or("+09:00").to_string();
+
+    rsx! {
+        aside { class: "inspector",
+            h4 { "記事" }
+            label { "タイトル"
+                textarea {
+                    class: "title-input",
+                    rows: "2",
+                    value: "{doc.title}",
+                    oninput: move |e| edit(Box::new(move |d| d.title = e.value())),
+                }
+            }
+            label { "スラッグ"
+                input {
+                    value: "{doc.slug}",
+                    title: "URL の最後の部分。ファイル名は変わりません。",
+                    oninput: move |e| edit(Box::new(move |d| d.slug = e.value())),
+                }
+            }
+            if !slug_is_valid(&doc.slug) { p { class: "warn small", "スラッグに / や空白は使えません" } }
+            label { class: "check",
+                input {
+                    r#type: "checkbox",
+                    checked: doc.draft,
+                    onchange: move |e| edit(Box::new(move |d| d.draft = e.checked())),
+                }
+                "下書き (サイトに出さない)"
+            }
+
+            h4 { "日時" }
+            label { "公開日時"
+                input {
+                    r#type: "datetime-local",
+                    value: "{date_local}",
+                    onchange: move |e| {
+                        let v = e.value();
+                        let off = offset.clone();
+                        if v.len() >= 16 {
+                            edit(Box::new(move |d| d.date = format!("{}:00{off}", &v[..16])));
+                        }
+                    },
+                }
+            }
+            button { onclick: move |_| edit(Box::new(|d| d.date = now_string())), "公開日時を今にする" }
+            if let Some(u) = doc.updated.as_ref().filter(|u| !u.is_empty()) {
+                p { class: "muted small", "更新日時: {display_date(u)}" }
+            }
+            if doc.wp_permalink().is_some() {
+                p { class: "muted small", "WordPress から移した記事なので、URL は以前のまま変わりません。" }
+            }
+
+            h4 { "分類" }
+            TokenInput {
+                label: "カテゴリ",
+                list_id: "cats",
+                values: doc.categories.clone(),
+                completions: cats,
+                onchange: move |v: Vec<String>| edit(Box::new(move |d| d.categories = v)),
+            }
+            TokenInput {
+                label: "タグ",
+                list_id: "tags",
+                values: doc.tags.clone(),
+                completions: tags,
+                onchange: move |v: Vec<String>| edit(Box::new(move |d| d.tags = v)),
+            }
+
+            h4 { "説明" }
+            label { "検索結果・SNS 用 (空なら本文の冒頭)"
+                textarea {
+                    rows: "3",
+                    value: "{doc.description.clone().unwrap_or_default()}",
+                    oninput: move |e| {
+                        let v = e.value();
+                        edit(Box::new(move |d| d.description = if v.is_empty() { None } else { Some(v) }))
+                    },
+                }
+            }
+
+            if let (Some(open), Some(repo)) = (open, repo) {
+                h4 { "ファイル" }
+                p { class: "small mono selectable", "URL: {repo.site_path(&doc, open.kind)}" }
+                p { class: "small mono selectable", "{open.path.file_name().unwrap_or_default().to_string_lossy()}" }
+                div { class: "buttons",
+                    button { onclick: move |_| reveal(state), "Finder で表示" }
+                    if let Some(url) = live {
+                        button { onclick: move |_| open_url(&url), "サイトで開く" }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// カテゴリ・タグの入力。Return か読点で確定、× で外す。
+#[component]
+fn TokenInput(label: String, list_id: String, values: Vec<String>, completions: Vec<String>, onchange: EventHandler<Vec<String>>) -> Element {
+    let mut draft = use_signal(String::new);
+    let current = values.clone();
+    let commit = {
+        let current = current.clone();
+        move |text: String| {
+            let mut v = current.clone();
+            for t in text.split([',', '、']).map(str::trim).filter(|t| !t.is_empty()) {
+                if !v.iter().any(|x| x == t) {
+                    v.push(t.to_string());
+                }
+            }
+            if v != current {
+                onchange.call(v);
+            }
+        }
+    };
+    let commit2 = commit.clone();
+    let existing: HashSet<&String> = values.iter().collect();
+    let options: Vec<String> = completions.iter().filter(|c| !existing.contains(c)).cloned().collect();
+
+    rsx! {
+        div { class: "tokens-field",
+            span { class: "field-label", "{label}" }
+            div { class: "tokens",
+                for (i, t) in values.iter().enumerate() {
+                    span { key: "{t}", class: "token",
+                        "{t}"
+                        button {
+                            class: "token-x",
+                            title: "外す",
+                            onclick: {
+                                let current = current.clone();
+                                move |_| {
+                                    let mut v = current.clone();
+                                    v.remove(i);
+                                    onchange.call(v);
+                                }
+                            },
+                            "×"
+                        }
+                    }
+                }
+                input {
+                    class: "token-input",
+                    list: "{list_id}",
+                    placeholder: "入力して Return",
+                    value: "{draft}",
+                    oninput: move |e| {
+                        let v = e.value();
+                        if v.ends_with(',') || v.ends_with('、') {
+                            commit(v);
+                            draft.set(String::new());
+                        } else {
+                            draft.set(v);
+                        }
+                    },
+                    onkeydown: move |e| {
+                        // 日本語入力の確定の Return では確定しない
+                        if e.key() == Key::Enter && !e.is_composing() {
+                            e.prevent_default();
+                            commit2(draft());
+                            draft.set(String::new());
+                        }
+                    },
+                }
+                datalist { id: "{list_id}",
+                    for o in options { option { value: "{o}" } }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 新しい記事
+
+#[component]
+fn NewPostSheet() -> Element {
+    let mut state = use_context::<AppState>();
+    let mut kind = use_signal(|| *state.kind.peek());
+    let mut title = use_signal(String::new);
+    let mut slug = use_signal(|| suggest_slug(""));
+    let mut slug_edited = use_signal(|| false);
+    let valid = !title.read().trim().is_empty() && slug_is_valid(&slug.read());
+    let url = match kind() {
+        PostKind::Post => format!("/年/月/日/{}/", slug()),
+        PostKind::Page => format!("/{}/", slug()),
+    };
+    let mut create = move || {
+        if valid && state.create_post(kind(), &title(), &slug()) {
+            state.modal.set(Modal::None);
+        }
+    };
+
+    rsx! {
+        div { class: "overlay",
+            div { class: "sheet",
+                h2 { "新しい記事" }
+                div { class: "segmented",
+                    for k in PostKind::ALL {
+                        button { class: if k == kind() { "on" } else { "" }, onclick: move |_| kind.set(k), "{k.label()}" }
+                    }
+                }
+                label { "タイトル"
+                    input {
+                        autofocus: true,
+                        value: "{title}",
+                        oninput: move |e| {
+                            title.set(e.value());
+                            if !slug_edited() { slug.set(suggest_slug(&e.value())); }
+                        },
+                        onkeydown: move |e| if e.key() == Key::Enter && !e.is_composing() { create() },
+                    }
+                }
+                label { "スラッグ"
+                    input {
+                        value: "{slug}",
+                        oninput: move |e| { slug.set(e.value()); slug_edited.set(true); },
+                    }
+                }
+                p { class: "muted small", "URL は {url} になります。下書きとして作ります。" }
+                div { class: "sheet-buttons",
+                    button { onclick: move |_| state.modal.set(Modal::None), "キャンセル" }
+                    button { class: "primary", disabled: !valid, onclick: move |_| create(), "作る" }
+                }
+            }
+        }
+    }
+}
+
+// MARK: - 公開
+
+#[component]
+fn PublishSheet() -> Element {
+    let mut state = use_context::<AppState>();
+    let Some(repo) = state.repo.read().clone() else { return rsx! {} };
+    let draft_open = state.doc.read().as_ref().is_some_and(|d| d.draft);
+    let title = state.doc.peek().as_ref().map(|d| d.title.clone()).unwrap_or_default();
+
+    let p = use_hook(|| Publisher {
+        changes: Signal::new(vec![]),
+        selected: Signal::new(HashSet::new()),
+        message: Signal::new(if title.is_empty() { "記事を更新".into() } else { format!("記事「{title}」を更新") }),
+        commit: Signal::new(true),
+        push: Signal::new(state.settings.peek().push_on_publish),
+        deploy: Signal::new(true),
+        branch: Signal::new(String::new()),
+        log: Signal::new(vec![]),
+        phase: Signal::new(Phase::Idle),
+        task: Signal::new(None),
+    });
+    let root = repo.root.clone();
+    use_hook({
+        let root = root.clone();
+        move || {
+            spawn(p.refresh(root));
+        }
+    });
+
+    let changes: Vec<Change> = p.changes.read().clone();
+    let selected = p.selected.read().clone();
+    let running = p.is_running();
+    let branch = p.branch.read().clone();
+    let n_selected = changes.iter().filter(|c| selected.contains(&c.path)).count();
+
+    let deploy_command = state.deploy_command();
+    let dry_run_command = state.dry_run_command();
+    // 本番へ出す前に、何をするかをシートの中で見せて確かめる
+    let mut confirm = use_signal(|| None::<String>);
+    let ask = move |_| {
+        let mut parts = vec![];
+        if *p.commit.peek() && n_selected > 0 {
+            parts.push(format!("{n_selected} 個のファイルをコミット"));
+        }
+        if *p.push.peek() {
+            parts.push(format!("{} を push", p.branch.peek()));
+        }
+        if *p.deploy.peek() {
+            parts.push("サーバーへ転送".into());
+        }
+        confirm.set(Some(parts.join(" → ")));
+    };
+    let root_run = root.clone();
+    let run = move |_| {
+        confirm.set(None);
+        let paths: Vec<String> = p.changes.peek().iter().map(|c| c.path.clone()).filter(|c| p.selected.peek().contains(c)).collect();
+        let steps = shell::publish_steps(
+            &paths,
+            &p.message.peek(),
+            *p.commit.peek(),
+            *p.push.peek(),
+            p.deploy.peek().then_some(deploy_command.as_str()),
+        );
+        p.run_steps(root_run.clone(), steps);
+    };
+    let root_dry = root.clone();
+    let dry = move |_| {
+        p.run_steps(root_dry.clone(), vec![shell::Step { title: "転送内容を確認しています".into(), command: dry_run_command.clone() }])
+    };
+
+    let log = p.log.read().clone();
+    let phase = p.phase.read().clone();
+    let mut message = p.message;
+    let (mut commit, mut push, mut deploy) = (p.commit, p.push, p.deploy);
+    let mut sel = p.selected;
+    let nothing = !(commit() || push() || deploy());
+
+    rsx! {
+        div { class: "overlay",
+            div { class: "sheet wide",
+                h2 { "サイトに公開" }
+                if draft_open {
+                    p { class: "warn", "⚠︎ 開いている記事は下書きです。下書きはサイトに出ません。公開するには「下書き」を外してください。" }
+                }
+                fieldset {
+                    legend { "変更したファイル (content/ と static/)" }
+                    if changes.is_empty() {
+                        p { class: "muted", "コミットしていない変更はありません。" }
+                    } else {
+                        ul { class: "changes",
+                            for c in changes {
+                                li { key: "{c.path}",
+                                    label { class: "check",
+                                        input {
+                                            r#type: "checkbox",
+                                            checked: selected.contains(&c.path),
+                                            onchange: {
+                                                let path = c.path.clone();
+                                                move |e: FormEvent| {
+                                                    if e.checked() { sel.write().insert(path.clone()); } else { sel.write().remove(&path); }
+                                                }
+                                            },
+                                        }
+                                        span { class: "change-label", "{c.label()}" }
+                                        span { class: "mono", "{c.path}" }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                label { class: "check",
+                    input { r#type: "checkbox", checked: commit(), onchange: move |e| commit.set(e.checked()) }
+                    "選んだファイルを Git にコミットする"
+                }
+                input { class: "indent", disabled: !commit(), value: "{message}", oninput: move |e| message.set(e.value()) }
+                label { class: "check",
+                    input { r#type: "checkbox", checked: push(), onchange: move |e| push.set(e.checked()) }
+                    "GitHub に push する (ブランチ: {branch})"
+                }
+                label { class: "check",
+                    input { r#type: "checkbox", checked: deploy(), onchange: move |e| deploy.set(e.checked()) }
+                    "サーバーへ転送する ({deploy_command_label(&state)})"
+                }
+                LogView { lines: log }
+                if let Some(summary) = confirm() {
+                    div { class: "confirm",
+                        div { class: "grow",
+                            strong { "本番のサイトに公開しますか?" }
+                            div { class: "small", "{summary}" }
+                        }
+                        button { onclick: move |_| confirm.set(None), "やめる" }
+                        button { class: "primary", onclick: run, "公開する" }
+                    }
+                } else {
+                div { class: "sheet-buttons",
+                    div { class: "status",
+                        match phase {
+                            Phase::Idle => rsx! {},
+                            Phase::Running(s) => rsx! { span { class: "spinner" } " {s}" },
+                            Phase::Succeeded => rsx! { span { class: "ok", "✓ 完了しました" } },
+                            Phase::Failed(s) => rsx! { span { class: "warn", "✗ {s}" } },
+                        }
+                    }
+                    button { disabled: running, title: "何が転送・削除されるかを見ます", onclick: dry, "転送内容を確認" }
+                    if running {
+                        button { onclick: move |_| p.cancel(), "中止" }
+                    } else {
+                        button { onclick: move |_| state.modal.set(Modal::None), "閉じる" }
+                    }
+                    button { class: "primary", disabled: running || nothing, onclick: ask, "公開する…" }
+                }
+                }
+            }
+        }
+    }
+}
+
+fn deploy_command_label(state: &AppState) -> String {
+    state.deploy_command()
+}
+
+#[component]
+fn LogView(lines: Vec<String>) -> Element {
+    // 最後の行が見えるようにする
+    let n = lines.len();
+    use_effect(use_reactive!(|n| {
+        let _ = n;
+        document::eval("const l = document.getElementById('log'); if (l) l.scrollTop = l.scrollHeight;");
+    }));
+    rsx! {
+        pre { id: "log", class: "log",
+            for (i, l) in lines.iter().enumerate() { div { key: "{i}", "{l}" } }
+        }
+    }
+}
+
+// MARK: - 設定
+
+#[component]
+fn SettingsSheet() -> Element {
+    let mut state = use_context::<AppState>();
+    let s = state.settings.read().clone();
+    let repo_path = state.repo.read().as_ref().map(|r| r.root.display().to_string()).unwrap_or("未設定".into());
+    let mut update = move |f: Box<dyn FnOnce(&mut crate::state::Settings)>| {
+        f(&mut state.settings.write());
+        state.settings.peek().save();
+    };
+    rsx! {
+        div { class: "overlay",
+            div { class: "sheet",
+                h2 { "設定" }
+                label { "ブログのフォルダ"
+                    div { class: "row",
+                        span { class: "mono small grow", "{repo_path}" }
+                        button { onclick: move |_| state.choose_repo(), "変更…" }
+                    }
+                }
+                label { "転送のコマンド"
+                    input { value: "{s.deploy_command}", oninput: move |e| update(Box::new(move |s| s.deploy_command = e.value())) }
+                }
+                label { "転送内容の確認のコマンド"
+                    input { value: "{s.dry_run_command}", oninput: move |e| update(Box::new(move |s| s.dry_run_command = e.value())) }
+                }
+                label { class: "check",
+                    input { r#type: "checkbox", checked: s.push_on_publish, onchange: move |e| update(Box::new(move |s| s.push_on_publish = e.checked())) }
+                    "公開するときに GitHub へ push する"
+                }
+                p { class: "muted small", "コマンドはブログのフォルダで、ログインシェル (zsh -l) から実行します。" }
+                div { class: "sheet-buttons",
+                    button { class: "primary", onclick: move |_| state.modal.set(Modal::None), "閉じる" }
+                }
+            }
+        }
+    }
+}
+
+/// 標準の base64 だけを読む小さなデコーダ (画像の受け渡し用)。
+mod base64_lite {
+    pub fn decode(s: &str) -> Option<Vec<u8>> {
+        fn val(c: u8) -> Option<u32> {
+            Some(match c {
+                b'A'..=b'Z' => c - b'A',
+                b'a'..=b'z' => c - b'a' + 26,
+                b'0'..=b'9' => c - b'0' + 52,
+                b'+' => 62,
+                b'/' => 63,
+                _ => return None,
+            } as u32)
+        }
+        let bytes: Vec<u8> = s.bytes().filter(|b| !b.is_ascii_whitespace() && *b != b'=').collect();
+        let mut out = Vec::with_capacity(bytes.len() * 3 / 4);
+        for chunk in bytes.chunks(4) {
+            let mut n = 0u32;
+            for (i, &c) in chunk.iter().enumerate() {
+                n |= val(c)? << (18 - 6 * i);
+            }
+            out.push((n >> 16) as u8);
+            if chunk.len() > 2 {
+                out.push((n >> 8) as u8);
+            }
+            if chunk.len() > 3 {
+                out.push(n as u8);
+            }
+        }
+        Some(out)
+    }
+}

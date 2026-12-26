@@ -6,22 +6,32 @@ cd "$(dirname "$0")/.."
 
 VERSION=$(cat VERSION)
 APP=dist/VEdit.app
-ARCH_FLAGS=(--arch arm64)
+TARGETS=(aarch64-apple-darwin)
 if [[ "${1:-}" == "--universal" ]]; then
-  ARCH_FLAGS=(--arch arm64 --arch x86_64)
+  TARGETS=(aarch64-apple-darwin x86_64-apple-darwin)
 fi
 
-swift build -c release "${ARCH_FLAGS[@]}"
-BIN=$(swift build -c release "${ARCH_FLAGS[@]}" --show-bin-path)/VEdit
+# Homebrew の cargo は x86_64 向けの標準ライブラリを持たないので、あれば rustup の cargo を使う
+CARGO=cargo
+if [[ -x "$HOME/.cargo/bin/rustup" ]]; then
+  CARGO="$HOME/.cargo/bin/cargo"
+  export RUSTC="$HOME/.cargo/bin/rustc"
+fi
+
+BINS=()
+for t in "${TARGETS[@]}"; do
+  [[ "$CARGO" != cargo ]] && "$HOME/.cargo/bin/rustup" target add "$t" >/dev/null 2>&1
+  MACOSX_DEPLOYMENT_TARGET=14.0 "$CARGO" build --release -p vedit --target "$t"
+  BINS+=("target/$t/release/vedit")
+done
+mkdir -p dist
+BIN=dist/vedit-bin
+lipo -create "${BINS[@]}" -output "$BIN"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
-cp "$BIN" "$APP/Contents/MacOS/VEdit"
+mv "$BIN" "$APP/Contents/MacOS/VEdit"
 cp packaging/AppIcon.icns "$APP/Contents/Resources/AppIcon.icns"
-# SwiftPM が作るリソースのバンドルがあれば入れる
-for b in "$(dirname "$BIN")"/*.bundle; do
-  [[ -e "$b" ]] && cp -R "$b" "$APP/Contents/Resources/"
-done
 
 cat > "$APP/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>

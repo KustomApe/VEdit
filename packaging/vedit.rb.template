@@ -27,6 +27,7 @@ cask "vedit" do
   uninstall quit: "com.kustomape.vedit"
 
   zap trash: [
+    "~/Library/Application Support/com.kustomape.vedit",
     "~/Library/Caches/com.kustomape.vedit",
     "~/Library/Preferences/com.kustomape.vedit.plist",
     "~/Library/Saved Application State/com.kustomape.vedit.savedState",
