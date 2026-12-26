@@ -1,7 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 
-use vedit_core::post::PostDocument;
+use vedit_core::post::{PostDocument, Status, Visibility};
 use vedit_core::repo::{self, PostKind, Repo};
 use vedit_core::{preview, shell};
 
@@ -113,7 +113,7 @@ fn create_list_and_path() {
     assert!(r.create(PostKind::Post, "x", "a/b").is_err());
     let list = r.list(PostKind::Post);
     assert_eq!(list.len(), 1);
-    assert!(list[0].draft);
+    assert_eq!(list[0].status, Status::Draft);
     let mut d = r.load(&p).unwrap();
     d.date = "2026-12-26T23:30:00+09:00".into();
     assert_eq!(r.site_path(&d, PostKind::Post), "/2026/12/26/hello-world/");
@@ -202,4 +202,70 @@ async fn publish_commits_only_selected_files() {
     assert!(log.output.contains("記事「it's」を更新"), "{}", log.output);
     assert!(log.output.contains("x.png") && !log.output.contains("a.md"), "{}", log.output);
     assert!(work.join("deployed.txt").exists());
+}
+
+#[test]
+fn visibility_and_status() {
+    // 書いていなければ公開。書き換えなければ差分は出ない
+    let d = PostDocument::parse(SAMPLE).unwrap();
+    assert_eq!(d.visibility, Visibility::Public);
+    assert_eq!(d.status(), Status::Public);
+    assert_eq!(d.serialize(), SAMPLE);
+
+    // 限定公開にすると visibility を書き、下書きは外れる
+    let mut d2 = d.clone();
+    d2.set_status(Status::Unlisted);
+    let text = d2.serialize();
+    assert!(text.contains("visibility = \"unlisted\""), "{text}");
+    assert!(text.contains("draft = false"));
+    let back = PostDocument::parse(&text).unwrap();
+    assert_eq!(back.status(), Status::Unlisted);
+    assert!(back.status().is_live());
+
+    // 非公開
+    d2.set_status(Status::Private);
+    let back = PostDocument::parse(&d2.serialize()).unwrap();
+    assert_eq!(back.status(), Status::Private);
+    assert!(!back.status().is_live());
+
+    // 下書きにすると visibility は消える
+    d2.set_status(Status::Draft);
+    let text = d2.serialize();
+    assert!(!text.contains("visibility"), "{text}");
+    assert!(text.contains("draft = true"));
+    assert_eq!(PostDocument::parse(&text).unwrap().status(), Status::Draft);
+
+    // 公開に戻すと元のファイルと同じ
+    d2.set_status(Status::Public);
+    assert_eq!(d2.serialize(), SAMPLE);
+
+    // "public" と明示してあれば、そのまま残す
+    let explicit = SAMPLE.replace("draft = false\n", "draft = false\nvisibility = \"public\"\n");
+    let e = PostDocument::parse(&explicit).unwrap();
+    assert_eq!(e.status(), Status::Public);
+    assert_eq!(e.serialize(), explicit);
+
+    // 知らない値は読めない
+    assert!(PostDocument::parse(&SAMPLE.replace("draft = false\n", "draft = false\nvisibility = \"secret\"\n")).is_err());
+}
+
+#[test]
+fn trash_refuses_files_outside_content() {
+    let (t, r) = temp_repo();
+    fs::write(t.path().join("site.toml.bak"), "x").unwrap();
+    assert!(r.trash(&t.path().join("site.toml.bak")).is_err());
+    fs::write(t.path().join("content/posts/note.txt"), "x").unwrap();
+    assert!(r.trash(&t.path().join("content/posts/note.txt")).is_err());
+    assert!(r.trash(&t.path().join("content/posts/missing.md")).is_err());
+    assert!(t.path().join("site.toml.bak").exists());
+}
+
+/// 本当にゴミ箱に移す (ゴミ箱にファイルが残るので、ふだんは走らせない): cargo test -- --ignored
+#[test]
+#[ignore]
+fn trash_moves_post_to_trash() {
+    let (_t, r) = temp_repo();
+    let p = r.create(PostKind::Post, "消す", "vedit-trash-test").unwrap();
+    r.trash(&p).unwrap();
+    assert!(!p.exists());
 }

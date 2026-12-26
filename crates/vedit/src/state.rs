@@ -135,6 +135,7 @@ pub enum Modal {
     NewPost,
     Publish,
     Settings,
+    Delete,
 }
 
 #[derive(Clone, Copy)]
@@ -373,7 +374,7 @@ impl AppState {
             return;
         }
         // 公開済みの記事の中身を変えたら、更新日時を付ける
-        if !doc.draft && !open.saved.draft && (doc.body != open.saved.body || doc.title != open.saved.title) {
+        if doc.status().is_live() && open.saved.status().is_live() && (doc.body != open.saved.body || doc.title != open.saved.title) {
             doc.updated = Some(now_string());
         }
         if let Err(e) = repo.save(&doc, &open.path) {
@@ -387,7 +388,7 @@ impl AppState {
         self.last_saved.set(Some(chrono_now_hm()));
         if let Some(s) = self.summaries.write().iter_mut().find(|s| s.path == open.path) {
             s.title = doc.title.clone();
-            s.draft = doc.draft;
+            s.status = doc.status();
             s.date = vedit_core::post::parse_date(&doc.date);
         }
         self.build_site();
@@ -413,11 +414,27 @@ impl AppState {
         }
     }
 
+    /// 開いている記事をゴミ箱に移す。書きかけの変更は保存しない。
+    pub fn delete_open(mut self) {
+        let (Some(repo), Some(open)) = (self.repo.peek().clone(), self.open.peek().clone()) else { return };
+        // 待っている自動保存を止める (消したファイルを書き戻さないように)
+        *self.edit_generation.write() += 1;
+        if let Err(e) = repo.trash(&open.path) {
+            self.error.set(Some(format!("{e:#}")));
+            return;
+        }
+        self.open.set(None);
+        self.doc.set(None);
+        self.reload_list();
+        self.reload_terms();
+        self.build_site();
+    }
+
     pub fn live_url(&self) -> Option<String> {
         let repo = self.repo.read().clone()?;
         let open = self.open.read().clone()?;
         let doc = self.doc.read().clone()?;
-        if doc.draft {
+        if !doc.status().is_live() {
             return None;
         }
         let path = repo.site_path(&doc, open.kind);

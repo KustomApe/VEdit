@@ -1,6 +1,6 @@
 //! プレビュー用の HTML。
 
-use crate::post::{PostDocument, display_date};
+use crate::post::{PostDocument, Status, display_date};
 
 /// sitegen と同じ設定で Markdown を HTML にする。
 pub fn render_markdown(md: &str) -> String {
@@ -22,8 +22,11 @@ pub fn quick_article(doc: &PostDocument) -> String {
         "<h1 class=\"entry-title\">{}",
         escape(if doc.title.is_empty() { "(タイトルなし)" } else { &doc.title })
     );
-    if doc.draft {
-        h += " <span class=\"draft\">下書き</span>";
+    match doc.status() {
+        Status::Draft | Status::Private | Status::Unlisted => {
+            h += &format!(" <span class=\"draft\">{}</span>", doc.status().label());
+        }
+        Status::Public => {}
     }
     h += &format!("</h1><p class=\"entry-meta meta\"><time>{}</time>", escape(&display_date(&doc.date)));
     if let Some(u) = doc.updated.as_deref().filter(|u| !u.is_empty()) {

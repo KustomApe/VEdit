@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Datelike, Local};
 use toml_edit::DocumentMut;
 
-use crate::post::{PostDocument, now_string, parse_date};
+use crate::post::{PostDocument, Status, now_string, parse_date};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PostKind {
@@ -41,7 +41,7 @@ pub struct PostSummary {
     pub kind: PostKind,
     pub title: String,
     pub date: Option<DateTime<chrono::FixedOffset>>,
-    pub draft: bool,
+    pub status: Status,
     /// 読めなかったときの理由。
     pub error: Option<String>,
 }
@@ -102,7 +102,7 @@ impl Repo {
                     kind,
                     title: doc.title.clone(),
                     date: parse_date(&doc.date),
-                    draft: doc.draft,
+                    status: doc.status(),
                     error: None,
                     path,
                 },
@@ -110,7 +110,7 @@ impl Repo {
                     kind,
                     title: path.file_stem().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default(),
                     date: None,
-                    draft: false,
+                    status: Status::Public,
                     error: Some(format!("{e:#}")),
                     path,
                 },
@@ -123,6 +123,16 @@ impl Repo {
     pub fn load(&self, path: &Path) -> Result<PostDocument> {
         let text = fs::read_to_string(path).with_context(|| format!("{} を読めません", path.display()))?;
         PostDocument::parse(&text)
+    }
+
+    /// 記事のファイルをゴミ箱に移す (Finder の「戻す」で戻せる)。content/ の中のファイルだけを受け付ける。
+    pub fn trash(&self, path: &Path) -> Result<()> {
+        let content = self.root.join("content").canonicalize()?;
+        let target = path.canonicalize().with_context(|| format!("{} がありません", path.display()))?;
+        if !target.starts_with(&content) || target.extension().is_none_or(|e| e != "md") {
+            bail!("{} は記事のファイルではありません", path.display());
+        }
+        trash_file(&target)
     }
 
     /// 書きかけで止まっても壊れないよう、別のファイルに書いてから置き換える。
@@ -270,4 +280,19 @@ pub fn safe_file_name(name: &str) -> String {
     }
     let ext = if ext == "jpeg" { "jpg".to_string() } else { ext };
     if ext.is_empty() { out } else { format!("{out}.{ext}") }
+}
+
+#[cfg(target_os = "macos")]
+fn trash_file(path: &Path) -> Result<()> {
+    use trash::TrashContext;
+    use trash::macos::{DeleteMethod, TrashContextExtMacos};
+    let mut ctx = TrashContext::default();
+    // Finder 経由だと自動操作の許可を求められるので、NSFileManager で移す
+    ctx.set_delete_method(DeleteMethod::NsFileManager);
+    ctx.delete(path).with_context(|| format!("{} をゴミ箱に移せません", path.display()))
+}
+
+#[cfg(not(target_os = "macos"))]
+fn trash_file(path: &Path) -> Result<()> {
+    trash::delete(path).with_context(|| format!("{} をゴミ箱に移せません", path.display()))
 }

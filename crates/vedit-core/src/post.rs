@@ -7,6 +7,63 @@ use anyhow::{Context, Result, bail};
 use chrono::{DateTime, FixedOffset, Local};
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
+/// 公開範囲 (前付けの `visibility`)。書かなければ公開。sitegen の Visibility と同じ。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Visibility {
+    #[default]
+    Public,
+    /// ページは作るが、一覧・フィード・検索・サイトマップに載せない (noindex)。
+    Unlisted,
+    /// サイトに出さない (プレビューにだけ出る)。
+    Private,
+}
+
+impl Visibility {
+    fn key(self) -> Option<&'static str> {
+        match self {
+            Visibility::Public => None,
+            Visibility::Unlisted => Some("unlisted"),
+            Visibility::Private => Some("private"),
+        }
+    }
+}
+
+/// 画面で選ぶ記事の状態。下書き (`draft`) と公開範囲 (`visibility`) をまとめて 1 つにしたもの。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Status {
+    Public,
+    Unlisted,
+    Private,
+    Draft,
+}
+
+impl Status {
+    pub const ALL: [Status; 4] = [Status::Public, Status::Unlisted, Status::Private, Status::Draft];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Status::Public => "公開",
+            Status::Unlisted => "限定公開",
+            Status::Private => "非公開",
+            Status::Draft => "下書き",
+        }
+    }
+
+    pub fn hint(self) -> &'static str {
+        match self {
+            Status::Public => "サイトに出ます。一覧・フィード・検索にも載ります。",
+            Status::Unlisted => "URL を知っている人だけが読めます。一覧・フィード・検索・サイトマップには載らず、検索エンジンにも登録されません。",
+            Status::Private => "サイトに出しません。公開をやめた記事を残しておくときに使います。",
+            Status::Draft => "書きかけ。サイトに出しません。",
+        }
+    }
+
+    /// サイトに出る (URL で読める) か。
+    pub fn is_live(self) -> bool {
+        matches!(self, Status::Public | Status::Unlisted)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PostDocument {
     pub title: String,
@@ -14,6 +71,7 @@ pub struct PostDocument {
     pub updated: Option<String>,
     pub slug: String,
     pub draft: bool,
+    pub visibility: Visibility,
     pub description: Option<String>,
     pub categories: Vec<String>,
     pub tags: Vec<String>,
@@ -30,6 +88,7 @@ impl PartialEq for PostDocument {
             && self.updated == o.updated
             && self.slug == o.slug
             && self.draft == o.draft
+            && self.visibility == o.visibility
             && self.description == o.description
             && self.categories == o.categories
             && self.tags == o.tags
@@ -46,6 +105,7 @@ impl PostDocument {
             updated: None,
             slug: slug.into(),
             draft: true,
+            visibility: Visibility::Public,
             description: None,
             categories: vec![],
             tags: vec![],
@@ -86,6 +146,13 @@ impl PostDocument {
             None => false,
             Some(i) => i.as_bool().context("draft は true か false にしてください")?,
         };
+        let visibility = match front.get("visibility").map(|i| i.as_str()) {
+            None => Visibility::Public,
+            Some(Some("public")) => Visibility::Public,
+            Some(Some("unlisted")) => Visibility::Unlisted,
+            Some(Some("private")) => Visibility::Private,
+            Some(_) => bail!("visibility は \"public\"、\"unlisted\"、\"private\" のどれかにしてください"),
+        };
         let terms = |key: &str| -> Result<Vec<String>> {
             let Some(item) = front.get("taxonomies").and_then(|t| t.get(key)) else {
                 return Ok(vec![]);
@@ -102,12 +169,33 @@ impl PostDocument {
             updated: string("updated")?,
             slug: required("slug")?,
             draft,
+            visibility,
             description: string("description")?,
             categories: terms("categories")?,
             tags: terms("tags")?,
             body: body.to_string(),
             front,
         })
+    }
+
+    pub fn status(&self) -> Status {
+        if self.draft {
+            return Status::Draft;
+        }
+        match self.visibility {
+            Visibility::Public => Status::Public,
+            Visibility::Unlisted => Status::Unlisted,
+            Visibility::Private => Status::Private,
+        }
+    }
+
+    pub fn set_status(&mut self, s: Status) {
+        self.draft = s == Status::Draft;
+        self.visibility = match s {
+            Status::Unlisted => Visibility::Unlisted,
+            Status::Private => Visibility::Private,
+            Status::Public | Status::Draft => Visibility::Public,
+        };
     }
 
     /// WordPress から移した記事なら、その時の URL。
@@ -123,6 +211,16 @@ impl PostDocument {
         set_str(&mut doc, "slug", Some(&self.slug));
         if doc.get("draft").and_then(Item::as_bool) != Some(self.draft) {
             doc["draft"] = value(self.draft);
+        }
+        // "public" と書いてあれば残す (書き方を保つ)。公開以外は必ず書く。
+        let written = match doc.get("visibility").and_then(Item::as_str) {
+            Some("public") | None => Visibility::Public,
+            Some("unlisted") => Visibility::Unlisted,
+            Some("private") => Visibility::Private,
+            Some(_) => Visibility::Public,
+        };
+        if written != self.visibility {
+            set_str(&mut doc, "visibility", self.visibility.key());
         }
         set_str(&mut doc, "description", self.description.as_deref().filter(|s| !s.trim().is_empty()));
         set_terms(&mut doc, "categories", &self.categories);

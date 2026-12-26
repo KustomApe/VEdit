@@ -166,6 +166,7 @@ fn menu() -> Menu {
             &item("publish", "公開…", Some(Accelerator::new(Some(Modifiers::SUPER | Modifiers::SHIFT), Code::KeyP))),
             &PredefinedMenuItem::separator(),
             &item("reveal", "Finder で表示", None),
+            &item("delete", "記事を削除…", None),
             &PredefinedMenuItem::close_window(Some("ウインドウを閉じる")),
         ],
     )

@@ -9,7 +9,7 @@ use dioxus::desktop::tao::event::{Event, WindowEvent};
 use dioxus::desktop::{use_muda_event_handler, use_wry_event_handler};
 use dioxus::prelude::*;
 use serde::Deserialize;
-use vedit_core::post::{display_date, now_string, parse_date};
+use vedit_core::post::{Status, display_date, now_string, parse_date};
 use vedit_core::repo::{slug_is_valid, suggest_slug};
 use vedit_core::shell::{self, Change};
 use vedit_core::{PostDocument, PostKind, preview};
@@ -33,6 +33,7 @@ pub fn App() -> Element {
             state.modal.clone().set(Modal::Publish);
         }
         "settings" => state.modal.clone().set(Modal::Settings),
+        "delete" if state.open.peek().is_some() => state.modal.clone().set(Modal::Delete),
         "reveal" => reveal(state),
         "reload" => state.refresh_from_disk(),
         "toggle-preview" => {
@@ -116,6 +117,7 @@ pub fn App() -> Element {
             Modal::NewPost => rsx! { NewPostSheet {} },
             Modal::Publish => rsx! { PublishSheet {} },
             Modal::Settings => rsx! { SettingsSheet {} },
+            Modal::Delete => rsx! { DeleteSheet {} },
             Modal::None => rsx! {},
         }
     }
@@ -168,14 +170,22 @@ fn Sidebar() -> Element {
     let q = state.search.read().trim().to_lowercase();
     let open_path = state.open.read().as_ref().map(|o| o.path.clone());
     let dirty = state.is_dirty();
-    let items: Vec<_> = state
-        .summaries
-        .read()
+    // 状態で絞り込む (None はすべて)
+    let mut filter = use_signal(|| None::<Status>);
+    let current = filter();
+    let all = state.summaries.read().clone();
+    let count_of = |st: Status| all.iter().filter(|s| s.error.is_none() && s.status == st).count();
+    let items: Vec<_> = all
         .iter()
+        .filter(|s| current.is_none_or(|f| s.error.is_none() && s.status == f))
         .filter(|s| q.is_empty() || s.title.to_lowercase().contains(&q) || s.file_name().to_lowercase().contains(&q))
         .cloned()
         .collect();
     let count = items.len();
+    let filter_options: Vec<(String, String)> = std::iter::once(("all".to_string(), format!("すべて ({})", all.len())))
+        .chain(Status::ALL.iter().map(|st| (format!("{st:?}"), format!("{} ({})", st.label(), count_of(*st)))))
+        .collect();
+    let filter_value = current.map_or("all".to_string(), |s| format!("{s:?}"));
 
     rsx! {
         aside { class: "sidebar",
@@ -195,6 +205,17 @@ fn Sidebar() -> Element {
                 value: "{state.search}",
                 oninput: move |e| state.search.set(e.value()),
             }
+            div { class: "filter-row",
+                select {
+                    class: "status-filter",
+                    title: "状態で絞り込む",
+                    value: "{filter_value}",
+                    onchange: move |e| filter.set(Status::ALL.into_iter().find(|s| format!("{s:?}") == e.value())),
+                    for (v, label) in filter_options {
+                        option { key: "{v}", value: "{v}", selected: v == filter_value, "{label}" }
+                    }
+                }
+            }
             ul { class: "post-list",
                 for s in items {
                     li {
@@ -211,7 +232,9 @@ fn Sidebar() -> Element {
                         }
                         div { class: "row-meta",
                             if let Some(d) = s.date { span { "{d.format(\"%Y/%m/%d\")}" } }
-                            if s.draft { span { class: "badge-draft", "下書き" } }
+                            if s.error.is_none() && s.status != Status::Public {
+                                span { class: "badge-status status-{s.status:?}", "{s.status.label()}" }
+                            }
                         }
                         if let Some(err) = &s.error { div { class: "row-error", "{err}" } }
                     }
@@ -305,6 +328,7 @@ fn Editor() -> Element {
     });
     rsx! {
         div { class: "editor-pane",
+            MarkdownBar {}
             textarea {
                 key: "{key}",
                 id: "editor",
@@ -316,6 +340,53 @@ fn Editor() -> Element {
                         d.body = e.value();
                     }
                 },
+            }
+        }
+    }
+}
+
+/// 書式のボタン。押すと bridge.js の window.vedit.format が Markdown を入れる (data-md で受ける)。
+/// None は区切り。
+const MD_BUTTONS: &[Option<(&str, &str, &str)>] = &[
+    Some(("h2", "見出し", r#"<b class="md-text">H2</b>"#)),
+    Some(("h3", "小見出し", r#"<b class="md-text">H3</b>"#)),
+    None,
+    Some(("bold", "太字 (⌘B)", r#"<b class="md-text md-bold">B</b>"#)),
+    Some(("italic", "斜体 (⌘I)", r#"<i class="md-text md-italic">I</i>"#)),
+    Some(("strike", "打ち消し線", r#"<s class="md-text">S</s>"#)),
+    Some(("code", "コード", r#"<svg viewBox="0 0 16 16"><path d="M5.5 4 1.8 8l3.7 4M10.5 4l3.7 4-3.7 4"/></svg>"#)),
+    None,
+    Some(("link", "リンク (⌘K)", r#"<svg viewBox="0 0 16 16"><path d="M6.6 9.4a3 3 0 0 0 4.2 0l2.3-2.3a3 3 0 0 0-4.2-4.2l-.9.9M9.4 6.6a3 3 0 0 0-4.2 0L2.9 8.9a3 3 0 0 0 4.2 4.2l.9-.9"/></svg>"#)),
+    Some(("image", "画像を入れる", r#"<svg viewBox="0 0 16 16"><rect x="2" y="3" width="12" height="10" rx="1.5"/><circle cx="5.8" cy="6.6" r="1.1"/><path d="m2.5 12 3.8-3.6 2.6 2.3 2-1.7 2.6 2.5"/></svg>"#)),
+    None,
+    Some(("ul", "箇条書き", r#"<svg viewBox="0 0 16 16"><path d="M6 4h8M6 8h8M6 12h8"/><circle cx="2.8" cy="4" r=".9" class="fill"/><circle cx="2.8" cy="8" r=".9" class="fill"/><circle cx="2.8" cy="12" r=".9" class="fill"/></svg>"#)),
+    Some(("ol", "番号付きの箇条書き", r#"<svg viewBox="0 0 16 16"><path d="M6.5 4h7.5M6.5 8h7.5M6.5 12h7.5M2.2 2.8l1-.6v3.3M1.9 9.4c.2-.6.7-.9 1.2-.9.6 0 1 .4 1 .9 0 .8-1.3 1.3-2.2 2.2h2.3"/></svg>"#)),
+    Some(("task", "チェックリスト", r#"<svg viewBox="0 0 16 16"><rect x="2" y="2.5" width="11" height="11" rx="2"/><path d="m5 8 2 2 3.5-4"/></svg>"#)),
+    Some(("quote", "引用", r#"<svg viewBox="0 0 16 16"><path d="M3 3v10M6.5 5h7M6.5 8h7M6.5 11h5"/></svg>"#)),
+    None,
+    Some(("codeblock", "コードブロック", r#"<svg viewBox="0 0 16 16"><rect x="1.8" y="2.5" width="12.4" height="11" rx="1.5"/><path d="M6 6.5 4.3 8 6 9.5M10 6.5l1.7 1.5L10 9.5"/></svg>"#)),
+    Some(("table", "表", r#"<svg viewBox="0 0 16 16"><rect x="1.8" y="2.5" width="12.4" height="11" rx="1.5"/><path d="M1.8 6.2h12.4M1.8 9.8h12.4M6 6.2v7.3"/></svg>"#)),
+    Some(("hr", "区切り線", r#"<svg viewBox="0 0 16 16"><path d="M1.8 8h12.4"/><path d="M5 4.5h6M5 11.5h6" class="thin"/></svg>"#)),
+];
+
+#[component]
+fn MarkdownBar() -> Element {
+    rsx! {
+        div { class: "md-bar", role: "toolbar", aria_label: "書式",
+            for (i, b) in MD_BUTTONS.iter().enumerate() {
+                if let Some((name, label, icon)) = b {
+                    button {
+                        key: "{name}",
+                        class: "md-button",
+                        "data-md": "{name}",
+                        title: "{label}",
+                        aria_label: "{label}",
+                        tabindex: "-1",
+                        dangerous_inner_html: "{icon}",
+                    }
+                } else {
+                    span { key: "sep{i}", class: "md-sep" }
+                }
             }
         }
     }
@@ -434,14 +505,19 @@ fn Inspector() -> Element {
                 }
             }
             if !slug_is_valid(&doc.slug) { p { class: "warn small", "スラッグに / や空白は使えません" } }
-            label { class: "check",
-                input {
-                    r#type: "checkbox",
-                    checked: doc.draft,
-                    onchange: move |e| edit(Box::new(move |d| d.draft = e.checked())),
+            div { class: "field-label", "状態" }
+            div { class: "segmented status-picker",
+                for st in Status::ALL {
+                    button {
+                        key: "{st:?}",
+                        class: if doc.status() == st { "on" } else { "" },
+                        title: "{st.hint()}",
+                        onclick: move |_| edit(Box::new(move |d| d.set_status(st))),
+                        "{st.label()}"
+                    }
                 }
-                "下書き (サイトに出さない)"
             }
+            p { class: "muted small status-hint", "{doc.status().hint()}" }
 
             h4 { "日時" }
             label { "公開日時"
@@ -502,6 +578,9 @@ fn Inspector() -> Element {
                     if let Some(url) = live {
                         button { onclick: move |_| open_url(&url), "サイトで開く" }
                     }
+                }
+                div { class: "danger-zone",
+                    button { class: "danger", onclick: move |_| state.modal.set(Modal::Delete), "記事を削除…" }
                 }
             }
         }
@@ -640,13 +719,52 @@ fn NewPostSheet() -> Element {
     }
 }
 
+// MARK: - 削除
+
+#[component]
+fn DeleteSheet() -> Element {
+    let mut state = use_context::<AppState>();
+    let Some(doc) = state.doc.read().clone() else { return rsx! {} };
+    let file = state.open.read().as_ref().map(|o| o.path.file_name().unwrap_or_default().to_string_lossy().into_owned()).unwrap_or_default();
+    let title = if doc.title.is_empty() { file.clone() } else { doc.title.clone() };
+    let was_live = state.open.read().as_ref().is_some_and(|o| o.saved.status().is_live());
+    rsx! {
+        div { class: "overlay",
+            div { class: "sheet",
+                h2 { "記事を削除" }
+                p { "「{title}」をゴミ箱に移します。" }
+                p { class: "muted small mono", "{file}" }
+                ul { class: "notes small",
+                    li { "Finder のゴミ箱から「戻す」で元に戻せます。" }
+                    if was_live {
+                        li { "サイトに出ている記事です。次に「公開」すると、サイトからも消えます。" }
+                    }
+                    li { "本文の画像 (static/) は消しません。" }
+                }
+                p { class: "muted small", "サイトから外すだけなら、削除せずに状態を「非公開」にする方法もあります。" }
+                div { class: "sheet-buttons",
+                    button { onclick: move |_| state.modal.set(Modal::None), "キャンセル" }
+                    button {
+                        class: "primary danger-fill",
+                        onclick: move |_| {
+                            state.modal.set(Modal::None);
+                            state.delete_open();
+                        },
+                        "ゴミ箱に移す"
+                    }
+                }
+            }
+        }
+    }
+}
+
 // MARK: - 公開
 
 #[component]
 fn PublishSheet() -> Element {
     let mut state = use_context::<AppState>();
     let Some(repo) = state.repo.read().clone() else { return rsx! {} };
-    let draft_open = state.doc.read().as_ref().is_some_and(|d| d.draft);
+    let open_status = state.doc.read().as_ref().map(|d| d.status());
     let title = state.doc.peek().as_ref().map(|d| d.title.clone()).unwrap_or_default();
 
     let p = use_hook(|| Publisher {
@@ -721,8 +839,11 @@ fn PublishSheet() -> Element {
         div { class: "overlay",
             div { class: "sheet wide",
                 h2 { "サイトに公開" }
-                if draft_open {
-                    p { class: "warn", "⚠︎ 開いている記事は下書きです。下書きはサイトに出ません。公開するには「下書き」を外してください。" }
+                match open_status {
+                    Some(Status::Draft) => rsx! { p { class: "warn", "⚠︎ 開いている記事は下書きです。サイトには出ません。公開するには、情報欄で状態を「公開」か「限定公開」にしてください。" } },
+                    Some(Status::Private) => rsx! { p { class: "warn", "⚠︎ 開いている記事は非公開です。サイトには出ません (公開済みなら、この公開でサイトから消えます)。" } },
+                    Some(Status::Unlisted) => rsx! { p { class: "muted", "開いている記事は限定公開です。URL を知っている人だけが読めて、一覧・フィード・検索には載りません。" } },
+                    _ => rsx! {},
                 }
                 fieldset {
                     legend { "変更したファイル (content/ と static/)" }
