@@ -36,7 +36,12 @@ fn main() {
         .with_disable_context_menu(false)
         .with_background_color((22, 21, 20, 255))
         .with_data_directory(state::support_dir().join("webview"))
-        .with_custom_head(format!("<style>{STYLE}</style><script>{BRIDGE_JS}</script>"))
+        // ページは文字コードの指定なしで返るので、UTF-8 を宣言する。さらに JS の日本語は \u で書き直し、
+        // 文字コードの解釈に左右されないようにする (ボタンで入れる仮の文字が化けないように)。
+        .with_custom_head(format!(
+            "<meta charset=\"utf-8\"><style>{STYLE}</style><script>{}</script>",
+            ascii_js(BRIDGE_JS)
+        ))
         .with_custom_event_handler(|event, _| {
             if let Event::Opened { urls } = event {
                 let mut files = OPENED_FILES.lock().unwrap();
@@ -206,4 +211,33 @@ fn menu() -> Menu {
     let m = Menu::new();
     m.append_items(&[&app, &file, &edit, &view, &window]).unwrap();
     m
+}
+
+/// ASCII 以外の文字を JS の \uXXXX に書き直す (BMP の外はサロゲートペア)。
+/// 文字列・コメント・正規表現のどこにあっても意味は変わらない。
+fn ascii_js(src: &str) -> String {
+    let mut out = String::with_capacity(src.len() * 2);
+    for c in src.chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            let mut buf = [0u16; 2];
+            for unit in c.encode_utf16(&mut buf) {
+                out.push_str(&format!("\\u{:04x}", unit));
+            }
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::ascii_js;
+
+    #[test]
+    fn ascii_js_escapes_non_ascii() {
+        assert_eq!(ascii_js("a('太字')"), "a('\\u592a\\u5b57')");
+        assert_eq!(ascii_js("😀"), "\\ud83d\\ude00");
+        assert!(ascii_js(super::BRIDGE_JS).is_ascii());
+    }
 }
