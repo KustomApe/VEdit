@@ -1,6 +1,6 @@
 # Releasing
 
-1. Bump `VERSION` and commit it to `main`.
+1. Bump `VERSION` and commit it to `master`.
 2. Run `scripts/release.sh`. It builds a universal app with `scripts/build-app.sh --universal`, creates the GitHub release `v<VERSION>` on `KustomApe/VEdit` with `dist/VEdit-<VERSION>.zip`, and updates `Casks/vedit.rb` in the tap.
 
 The script needs `gh` logged in, and stops if the release for `VERSION` already exists. Override the repositories with `REPO` and `TAP_REPO`.
