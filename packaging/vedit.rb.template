@@ -1,0 +1,23 @@
+cask "vedit" do
+  version "@VERSION@"
+  sha256 "@SHA256@"
+
+  url "@URL@"
+  name "VEdit"
+  desc "Markdown editor that edits and publishes the eisukenakanishi.com blog"
+  homepage "https://github.com/@REPO@"
+
+  depends_on macos: ">= :sonoma"
+
+  app "VEdit.app"
+
+  # Developer ID で署名・公証していないので、ダウンロード時に付く隔離属性を外す
+  postflight do
+    system_command "/usr/bin/xattr", args: ["-dr", "com.apple.quarantine", "#{appdir}/VEdit.app"]
+  end
+
+  zap trash: [
+    "~/Library/Caches/com.kustomape.vedit",
+    "~/Library/Preferences/com.kustomape.vedit.plist",
+  ]
+end
