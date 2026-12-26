@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024"><defs>
+<filter id="sh" x="-10%" y="-10%" width="120%" height="125%"><feDropShadow dx="0" dy="12" stdDeviation="14" flood-opacity="0.28"/></filter>
+<filter id="ink" x="-10%" y="-10%" width="120%" height="120%"><feTurbulence type="fractalNoise" baseFrequency="0.035" numOctaves="3" seed="7"/><feDisplacementMap in="SourceGraphic" scale="16" xChannelSelector="R" yChannelSelector="G"/></filter>
+<filter id="blot" x="-20%" y="-20%" width="140%" height="140%"><feTurbulence type="fractalNoise" baseFrequency="0.012" numOctaves="4" seed="3"/><feDisplacementMap in="SourceGraphic" scale="90" xChannelSelector="R" yChannelSelector="G"/></filter>
+<filter id="grain"><feTurbulence type="fractalNoise" baseFrequency="0.85" numOctaves="2" seed="5"/><feColorMatrix type="saturate" values="0"/></filter>
+<clipPath id="sq"><rect x="100" y="100" width="824" height="824" rx="185"/></clipPath>
+<linearGradient id="washi" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#f6f2e9"/><stop offset="1" stop-color="#e4ddcd"/></linearGradient>
+<linearGradient id="sumi" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="#2a2928"/><stop offset="1" stop-color="#0b0b0b"/></linearGradient>
+</defs><rect x="100" y="100" width="824" height="824" rx="185" fill="url(#washi)" filter="url(#sh)"/>
+<g clip-path="url(#sq)"><rect x="100" y="100" width="824" height="824" filter="url(#grain)" opacity="0.07"/></g><g transform=""><path d="M292 300 C300 270 370 262 408 284 C430 298 432 320 438 340 L540 640 L650 330 C668 290 700 260 742 236 C712 280 690 330 676 380 L560 720 C548 752 512 760 492 730 L318 352 C306 330 288 318 292 300 Z" fill="#141312" filter="url(#ink)"/><g filter="url(#ink)"><path d="M598 540 L648 392" stroke="#ece6d9" stroke-width="4" stroke-linecap="round" opacity="0.85"/><path d="M608 540 L658 392" stroke="#ece6d9" stroke-width="3" stroke-linecap="round" opacity="0.85"/><path d="M618 540 L668 392" stroke="#ece6d9" stroke-width="5" stroke-linecap="round" opacity="0.85"/></g></g></svg>

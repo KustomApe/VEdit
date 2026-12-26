@@ -42,7 +42,7 @@ cargo run -p vedit                 # そのまま起動
 scripts/build-app.sh               # dist/VEdit.app と dist/VEdit-<版>.zip を作る (--universal で Intel 用も)
 open dist/VEdit.app
 # アイコンを作り直すとき
-swift scripts/make-icon.swift packaging/AppIcon.iconset && iconutil -c icns packaging/AppIcon.iconset -o packaging/AppIcon.icns
+scripts/make-icon.sh               # packaging/AppIcon.svg から AppIcon.icns を作る (resvg が要る)
 ```
 
 ほかのフォルダで試すときは、引数で上書きできます (設定には残りません)。
