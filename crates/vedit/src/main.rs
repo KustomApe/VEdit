@@ -34,7 +34,7 @@ fn main() {
         .with_window(window)
         .with_menu(menu())
         .with_disable_context_menu(false)
-        .with_background_color((30, 30, 32, 255))
+        .with_background_color((22, 21, 20, 255))
         .with_data_directory(state::support_dir().join("webview"))
         .with_custom_head(format!("<style>{STYLE}</style><script>{BRIDGE_JS}</script>"))
         .with_custom_event_handler(|event, _| {

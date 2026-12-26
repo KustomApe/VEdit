@@ -131,12 +131,15 @@ fn open_url(url: &str) {
     let _ = std::process::Command::new("open").arg(url).spawn();
 }
 
+/// アプリのアイコン (packaging/AppIcon.svg) の筆の V。色は文字の色に合わせる。
+const BRUSH_V: &str = r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="262 206 510 584" aria-hidden="true"><defs><filter id="wv-ink" x="-10%" y="-10%" width="120%" height="120%"><feTurbulence type="fractalNoise" baseFrequency="0.035" numOctaves="3" seed="7"/><feDisplacementMap in="SourceGraphic" scale="16" xChannelSelector="R" yChannelSelector="G"/></filter></defs><path d="M292 300 C300 270 370 262 408 284 C430 298 432 320 438 340 L540 640 L650 330 C668 290 700 260 742 236 C712 280 690 330 676 380 L560 720 C548 752 512 760 492 730 L318 352 C306 330 288 318 292 300 Z" fill="currentColor" filter="url(#wv-ink)"/></svg>"##;
+
 #[component]
 fn Welcome() -> Element {
     let state = use_context::<AppState>();
     rsx! {
         div { class: "welcome",
-            div { class: "welcome-icon", "📝" }
+            div { class: "welcome-icon", dangerous_inner_html: BRUSH_V }
             h2 { "ブログのフォルダを選んでください" }
             p { class: "muted", "site.toml と content/ のあるフォルダ (例: ~/dev/eisukenakanishi.com)" }
             button { class: "primary large", onclick: move |_| state.choose_repo(), "フォルダを選ぶ…" }
@@ -150,7 +153,7 @@ fn ErrorBanner() -> Element {
     let Some(msg) = state.error.read().clone() else { return rsx! {} };
     rsx! {
         div { class: "error-banner",
-            span { "⚠️ {msg}" }
+            span { span { class: "warn", "⚠︎" } "{msg}" }
             button { onclick: move |_| state.error.set(None), "閉じる" }
         }
     }
