@@ -8,5 +8,7 @@ edition = "2024"
 license = "MIT"
 
 [profile.release]
-strip = true
+# strip は scripts/build-app.sh で Apple の strip を使う。rustc の strip で作った手続きマクロの
+# dylib は、新しい macOS で読み込めない (mis-aligned LINKEDIT string pool)。
+strip = false
 lto = "thin"

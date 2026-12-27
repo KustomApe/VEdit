@@ -27,6 +27,7 @@ done
 mkdir -p dist
 BIN=dist/vedit-bin
 lipo -create "${BINS[@]}" -output "$BIN"
+/usr/bin/strip "$BIN"
 
 rm -rf "$APP"
 mkdir -p "$APP/Contents/MacOS" "$APP/Contents/Resources"
