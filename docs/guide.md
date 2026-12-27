@@ -11,6 +11,18 @@
 - **画像**: ドラッグ&ドロップか貼り付けで `static/images/年/月/` に取り込み、本文にリンクを入れます。
 - **自動保存**: 1.5 秒手を止めると保存します。公開済みの記事の本文やタイトルを変えると `updated` を付けます。
 
+## ローカル下書き
+
+⌘N で作った記事は、まずこの Mac の下書きになります。左の「ローカル下書き」に最後に保存した順で並びます。
+
+- すべての下書きを `~/Library/Application Support/com.kustomape.vedit/drafts.json` の 1 ファイルに保存します。公開するまで、記事はブログのフォルダにも Git にも入りません。
+- 下書きを開いて「公開…」を押し、公開か限定公開を選んで「公開する」を押すと、`content/` に記事ファイルを書き出し、下書きから外して、コミット・push・転送まで行います。
+- 公開日時は、変えていなければ公開したときの日時になります。
+- 途中で push や転送に失敗したときは、記事は `content/` にあります。もう一度「公開…」を押せば続きができます。
+- 削除すると、内容を `.md` のファイルにしてゴミ箱に入れます。
+- 本文に入れた画像だけは、下書きのうちから `static/images/` に入ります。下書きを公開する前にほかの記事を公開すると、画像はサーバーへ転送されます。
+- この Mac にしかないので、バックアップは Time Machine などで取ってください。
+
 ## 記事の状態
 
 情報欄の「状態」で選びます。前付けの `draft` と `visibility` に書きます (sitegen が `visibility` に対応している必要があります)。
@@ -20,7 +32,7 @@
 | 公開 | `draft = false` (`visibility` なし) | 一覧・フィード・検索・サイトマップに載る |
 | 限定公開 | `visibility = "unlisted"` | ページはあるが、一覧・フィード・検索・サイトマップに載らず、noindex を付ける。URL を知っている人だけが読める |
 | 非公開 | `visibility = "private"` | サイトに出さない。公開をやめた記事を残しておく用 |
-| 下書き | `draft = true` | サイトに出さない。書きかけ |
+| 下書き | `draft = true` | サイトに出さない。書きかけ。ローカル下書きと違い、ブログのフォルダと Git に入る |
 
 非公開と下書きも、プレビューには出ます。
 
@@ -50,4 +62,4 @@
 | 転送内容の確認のコマンド | `make deploy-dry` |
 | 公開するときに push する | オン |
 
-設定は `~/Library/Application Support/com.kustomape.vedit/settings.json`、サイトのプレビューは `~/Library/Caches/com.kustomape.vedit/` に置きます。
+設定とローカル下書き (`drafts.json`) は `~/Library/Application Support/com.kustomape.vedit/`、サイトのプレビューは `~/Library/Caches/com.kustomape.vedit/` に置きます。

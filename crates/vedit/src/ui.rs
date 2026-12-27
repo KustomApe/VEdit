@@ -14,7 +14,7 @@ use vedit_core::repo::{slug_is_valid, suggest_slug};
 use vedit_core::shell::{self, Change};
 use vedit_core::{PostDocument, PostKind, preview};
 
-use crate::state::{AppState, BuildState, Modal, Phase, PreviewMode, Publisher, SharedRoots, encode_path};
+use crate::state::{AppState, BuildState, ListView, Modal, Phase, PreviewMode, Publisher, SharedRoots, Source, encode_path};
 
 pub static ROOTS: OnceLock<SharedRoots> = OnceLock::new();
 
@@ -57,7 +57,7 @@ pub fn App() -> Element {
             match event {
                 WindowEvent::Focused(true) => state.refresh_from_disk(),
                 WindowEvent::Focused(false) | WindowEvent::CloseRequested | WindowEvent::Destroyed => {
-                    state.save_if_needed()
+                    state.save_if_needed();
                 }
                 _ => {}
             }
@@ -125,7 +125,11 @@ pub fn App() -> Element {
 
 fn reveal(state: AppState) {
     if let Some(o) = state.open.peek().as_ref() {
-        let _ = std::process::Command::new("open").arg("-R").arg(&o.path).spawn();
+        let path = match &o.source {
+            Source::File(path) => path.clone(),
+            Source::Draft(_) => state.draft_store().path,
+        };
+        let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
     }
 }
 
@@ -166,9 +170,10 @@ fn ErrorBanner() -> Element {
 #[component]
 fn Sidebar() -> Element {
     let mut state = use_context::<AppState>();
-    let kind = *state.kind.read();
+    let view = *state.view.read();
     let q = state.search.read().trim().to_lowercase();
-    let open_path = state.open.read().as_ref().map(|o| o.path.clone());
+    let open_source = state.open.read().as_ref().map(|o| o.source.clone());
+    let is_open = |s: &Source| open_source.as_ref() == Some(s);
     let dirty = state.is_dirty();
     // 状態で絞り込む (None はすべて)
     let mut filter = use_signal(|| None::<Status>);
@@ -179,9 +184,26 @@ fn Sidebar() -> Element {
         .iter()
         .filter(|s| current.is_none_or(|f| s.error.is_none() && s.status == f))
         .filter(|s| q.is_empty() || s.title.to_lowercase().contains(&q) || s.file_name().to_lowercase().contains(&q))
-        .cloned()
+        .map(|s| (Source::File(s.path.clone()), s.clone()))
         .collect();
-    let count = items.len();
+    // ローカルの下書き (id・種類・題・最後に保存した日・読めない理由)
+    let drafts: Vec<_> = state
+        .drafts
+        .read()
+        .iter()
+        .filter(|_| view == ListView::Drafts)
+        .map(|d| {
+            let (title, error) = match d.document() {
+                Ok(doc) => (doc.title, None),
+                Err(e) => (String::new(), Some(format!("{e:#}"))),
+            };
+            let title = if title.is_empty() { "(タイトルなし)".to_string() } else { title };
+            let saved = parse_date(&d.modified).map(|t| t.format("%Y/%m/%d %H:%M").to_string()).unwrap_or_default();
+            (Source::Draft(d.id.clone()), d.id.clone(), d.kind, title, saved, error)
+        })
+        .filter(|d| q.is_empty() || d.3.to_lowercase().contains(&q))
+        .collect();
+    let count = items.len() + drafts.len();
     let filter_options: Vec<(String, String)> = std::iter::once(("all".to_string(), format!("すべて ({})", all.len())))
         .chain(Status::ALL.iter().map(|st| (format!("{st:?}"), format!("{} ({})", st.label(), count_of(*st)))))
         .collect();
@@ -189,12 +211,12 @@ fn Sidebar() -> Element {
 
     rsx! {
         aside { class: "sidebar",
-            div { class: "segmented",
-                for k in PostKind::ALL {
+            div { class: "segmented list-view",
+                for v in ListView::ALL {
                     button {
-                        class: if k == kind { "on" } else { "" },
-                        onclick: move |_| state.set_kind(k),
-                        "{k.label()}"
+                        class: if v == view { "on" } else { "" },
+                        onclick: move |_| state.set_view(v),
+                        "{v.label()}"
                     }
                 }
             }
@@ -205,30 +227,56 @@ fn Sidebar() -> Element {
                 value: "{state.search}",
                 oninput: move |e| state.search.set(e.value()),
             }
-            div { class: "filter-row",
-                select {
-                    class: "status-filter",
-                    title: "状態で絞り込む",
-                    value: "{filter_value}",
-                    onchange: move |e| filter.set(Status::ALL.into_iter().find(|s| format!("{s:?}") == e.value())),
-                    for (v, label) in filter_options {
-                        option { key: "{v}", value: "{v}", selected: v == filter_value, "{label}" }
+            if view != ListView::Drafts {
+                div { class: "filter-row",
+                    select {
+                        class: "status-filter",
+                        title: "状態で絞り込む",
+                        value: "{filter_value}",
+                        onchange: move |e| filter.set(Status::ALL.into_iter().find(|s| format!("{s:?}") == e.value())),
+                        for (v, label) in filter_options {
+                            option { key: "{v}", value: "{v}", selected: v == filter_value, "{label}" }
+                        }
                     }
                 }
             }
             ul { class: "post-list",
-                for s in items {
+                if view == ListView::Drafts && count == 0 {
+                    p { class: "muted small list-empty",
+                        if q.is_empty() { "この Mac にだけある下書きです。「＋ 新規」で作ると、ここに入ります。" } else { "見つかりません。" }
+                    }
+                }
+                for (source, id, kind, title, saved, error) in drafts {
+                    li {
+                        key: "draft-{id}",
+                        class: if is_open(&source) { "selected" } else { "" },
+                        onclick: {
+                            let source = source.clone();
+                            move |_| state.select(&source)
+                        },
+                        div { class: "row-title",
+                            "{title}"
+                            if dirty && is_open(&source) { span { class: "dot", "●" } }
+                        }
+                        div { class: "row-meta",
+                            span { "{saved}" }
+                            if kind == PostKind::Page { span { class: "badge-status", "{kind.label()}" } }
+                        }
+                        if let Some(err) = error { div { class: "row-error", "{err}" } }
+                    }
+                }
+                for (source, s) in items {
                     li {
                         key: "{s.path.display()}",
-                        class: if open_path.as_ref() == Some(&s.path) { "selected" } else { "" },
+                        class: if is_open(&source) { "selected" } else { "" },
                         onclick: {
-                            let p = s.path.clone();
-                            move |_| state.select(&p)
+                            let source = source.clone();
+                            move |_| state.select(&source)
                         },
                         div { class: "row-title",
                             if s.error.is_some() { span { class: "warn", "⚠︎ " } }
                             {if s.title.is_empty() { s.file_name() } else { s.title.clone() }}
-                            if dirty && open_path.as_ref() == Some(&s.path) { span { class: "dot", "●" } }
+                            if dirty && is_open(&source) { span { class: "dot", "●" } }
                         }
                         div { class: "row-meta",
                             if let Some(d) = s.date { span { "{d.format(\"%Y/%m/%d\")}" } }
@@ -476,6 +524,7 @@ fn Inspector() -> Element {
     let open = state.open.read().clone();
     let repo = state.repo.read().clone();
     let live = state.live_url();
+    let is_draft = open.as_ref().is_some_and(|o| o.is_draft());
 
     let mut edit = move |f: Box<dyn FnOnce(&mut PostDocument)>| {
         if let Some(d) = state.doc.write().as_mut() {
@@ -506,18 +555,22 @@ fn Inspector() -> Element {
             }
             if !slug_is_valid(&doc.slug) { p { class: "warn small", "スラッグに / や空白は使えません" } }
             div { class: "field-label", "状態" }
-            div { class: "segmented status-picker",
-                for st in Status::ALL {
-                    button {
-                        key: "{st:?}",
-                        class: if doc.status() == st { "on" } else { "" },
-                        title: "{st.hint()}",
-                        onclick: move |_| edit(Box::new(move |d| d.set_status(st))),
-                        "{st.label()}"
+            if is_draft {
+                p { class: "small status-hint", "ローカルの下書き。この Mac にだけあります。「公開…」を押すと記事になってサイトに出ます。" }
+            } else {
+                div { class: "segmented status-picker",
+                    for st in Status::ALL {
+                        button {
+                            key: "{st:?}",
+                            class: if doc.status() == st { "on" } else { "" },
+                            title: "{st.hint()}",
+                            onclick: move |_| edit(Box::new(move |d| d.set_status(st))),
+                            "{st.label()}"
+                        }
                     }
                 }
+                p { class: "muted small status-hint", "{doc.status().hint()}" }
             }
-            p { class: "muted small status-hint", "{doc.status().hint()}" }
 
             h4 { "日時" }
             label { "公開日時"
@@ -534,6 +587,9 @@ fn Inspector() -> Element {
                 }
             }
             button { onclick: move |_| edit(Box::new(|d| d.date = now_string())), "公開日時を今にする" }
+            if is_draft {
+                p { class: "muted small", "変えなければ、公開したときの日時になります。" }
+            }
             if let Some(u) = doc.updated.as_ref().filter(|u| !u.is_empty()) {
                 p { class: "muted small", "更新日時: {display_date(u)}" }
             }
@@ -572,7 +628,7 @@ fn Inspector() -> Element {
             if let (Some(open), Some(repo)) = (open, repo) {
                 h4 { "ファイル" }
                 p { class: "small mono selectable", "URL: {repo.site_path(&doc, open.kind)}" }
-                p { class: "small mono selectable", "{open.path.file_name().unwrap_or_default().to_string_lossy()}" }
+                p { class: "small mono selectable", "{source_name(&state, &open.source)}" }
                 div { class: "buttons",
                     button { onclick: move |_| reveal(state), "Finder で表示" }
                     if let Some(url) = live {
@@ -580,11 +636,20 @@ fn Inspector() -> Element {
                     }
                 }
                 div { class: "danger-zone",
-                    button { class: "danger", onclick: move |_| state.modal.set(Modal::Delete), "記事を削除…" }
+                    button { class: "danger", onclick: move |_| state.modal.set(Modal::Delete), if is_draft { "下書きを削除…" } else { "記事を削除…" } }
                 }
             }
         }
     }
+}
+
+/// 保存先のファイル名。
+fn source_name(state: &AppState, source: &Source) -> String {
+    let path = match source {
+        Source::File(path) => path.clone(),
+        Source::Draft(_) => state.draft_store().path,
+    };
+    path.file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
 
 /// カテゴリ・タグの入力。Return か読点で確定、× で外す。
@@ -668,7 +733,10 @@ fn TokenInput(label: String, list_id: String, values: Vec<String>, completions: 
 #[component]
 fn NewPostSheet() -> Element {
     let mut state = use_context::<AppState>();
-    let mut kind = use_signal(|| *state.kind.peek());
+    let mut kind = use_signal(|| match *state.view.peek() {
+        ListView::Files(k) => k,
+        ListView::Drafts => PostKind::Post,
+    });
     let mut title = use_signal(String::new);
     let mut slug = use_signal(|| suggest_slug(""));
     let mut slug_edited = use_signal(|| false);
@@ -709,7 +777,7 @@ fn NewPostSheet() -> Element {
                         oninput: move |e| { slug.set(e.value()); slug_edited.set(true); },
                     }
                 }
-                p { class: "muted small", "URL は {url} になります。下書きとして作ります。" }
+                p { class: "muted small", "URL は {url} になります。この Mac の下書きとして作り、公開するまでブログのフォルダには入れません。" }
                 div { class: "sheet-buttons",
                     button { onclick: move |_| state.modal.set(Modal::None), "キャンセル" }
                     button { class: "primary", disabled: !valid, onclick: move |_| create(), "作る" }
@@ -725,23 +793,30 @@ fn NewPostSheet() -> Element {
 fn DeleteSheet() -> Element {
     let mut state = use_context::<AppState>();
     let Some(doc) = state.doc.read().clone() else { return rsx! {} };
-    let file = state.open.read().as_ref().map(|o| o.path.file_name().unwrap_or_default().to_string_lossy().into_owned()).unwrap_or_default();
+    let is_draft = state.open.read().as_ref().is_some_and(|o| o.is_draft());
+    let file = state.open.read().as_ref().map(|o| source_name(&state, &o.source)).unwrap_or_default();
     let title = if doc.title.is_empty() { file.clone() } else { doc.title.clone() };
     let was_live = state.open.read().as_ref().is_some_and(|o| o.saved.status().is_live());
     rsx! {
         div { class: "overlay",
             div { class: "sheet",
-                h2 { "記事を削除" }
+                h2 { if is_draft { "下書きを削除" } else { "記事を削除" } }
                 p { "「{title}」をゴミ箱に移します。" }
-                p { class: "muted small mono", "{file}" }
+                if !is_draft { p { class: "muted small mono", "{file}" } }
                 ul { class: "notes small",
-                    li { "Finder のゴミ箱から「戻す」で元に戻せます。" }
+                    if is_draft {
+                        li { "内容は .md のファイルとしてゴミ箱に入ります。一覧には自動では戻せません。" }
+                    } else {
+                        li { "Finder のゴミ箱から「戻す」で元に戻せます。" }
+                    }
                     if was_live {
                         li { "サイトに出ている記事です。次に「公開」すると、サイトからも消えます。" }
                     }
                     li { "本文の画像 (static/) は消しません。" }
                 }
-                p { class: "muted small", "サイトから外すだけなら、削除せずに状態を「非公開」にする方法もあります。" }
+                if !is_draft {
+                    p { class: "muted small", "サイトから外すだけなら、削除せずに状態を「非公開」にする方法もあります。" }
+                }
                 div { class: "sheet-buttons",
                     button { onclick: move |_| state.modal.set(Modal::None), "キャンセル" }
                     button {
@@ -765,12 +840,17 @@ fn PublishSheet() -> Element {
     let mut state = use_context::<AppState>();
     let Some(repo) = state.repo.read().clone() else { return rsx! {} };
     let open_status = state.doc.read().as_ref().map(|d| d.status());
+    // 開いているローカルの下書きの題。公開すると記事になるので None に変わる
+    let draft_title = state.open.read().as_ref().filter(|o| o.is_draft()).map(|o| o.saved.title.clone());
+    let has_draft = draft_title.is_some();
+    let mut include_draft = use_signal(|| true);
+    let mut draft_status = use_signal(|| Status::Public);
     let title = state.doc.peek().as_ref().map(|d| d.title.clone()).unwrap_or_default();
 
     let p = use_hook(|| Publisher {
         changes: Signal::new(vec![]),
         selected: Signal::new(HashSet::new()),
-        message: Signal::new(if title.is_empty() { "記事を更新".into() } else { format!("記事「{title}」を更新") }),
+        message: Signal::new(if title.is_empty() { "記事を更新".into() } else if has_draft { format!("記事「{title}」を公開") } else { format!("記事「{title}」を更新") }),
         commit: Signal::new(true),
         push: Signal::new(state.settings.peek().push_on_publish),
         deploy: Signal::new(true),
@@ -799,8 +879,16 @@ fn PublishSheet() -> Element {
     let mut confirm = use_signal(|| None::<String>);
     let ask = move |_| {
         let mut parts = vec![];
-        if *p.commit.peek() && n_selected > 0 {
-            parts.push(format!("{n_selected} 個のファイルをコミット"));
+        let mut n_files = n_selected;
+        if has_draft && include_draft() {
+            if !state.can_publish_draft(draft_status()) {
+                return;
+            }
+            parts.push(format!("下書きを記事にする ({})", draft_status().label()));
+            n_files += 1;
+        }
+        if *p.commit.peek() && n_files > 0 {
+            parts.push(format!("{n_files} 個のファイルをコミット"));
         }
         if *p.push.peek() {
             parts.push(format!("{} を push", p.branch.peek()));
@@ -813,7 +901,14 @@ fn PublishSheet() -> Element {
     let root_run = root.clone();
     let run = move |_| {
         confirm.set(None);
-        let paths: Vec<String> = p.changes.peek().iter().map(|c| c.path.clone()).filter(|c| p.selected.peek().contains(c)).collect();
+        let mut paths: Vec<String> = p.changes.peek().iter().map(|c| c.path.clone()).filter(|c| p.selected.peek().contains(c)).collect();
+        if has_draft && include_draft() {
+            // ここで初めてブログのフォルダに書き出す
+            let Some(path) = state.publish_open_draft(draft_status()) else { return };
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
         let steps = shell::publish_steps(
             &paths,
             &p.message.peek(),
@@ -839,7 +934,29 @@ fn PublishSheet() -> Element {
         div { class: "overlay",
             div { class: "sheet wide",
                 h2 { "サイトに公開" }
-                match open_status {
+                if let Some(title) = &draft_title {
+                    fieldset {
+                        legend { "ローカルの下書き" }
+                        label { class: "check",
+                            input { r#type: "checkbox", checked: include_draft(), disabled: running, onchange: move |e| { include_draft.set(e.checked()); confirm.set(None); } }
+                            span { "「{title}」を公開する" }
+                        }
+                        if include_draft() {
+                            div { class: "segmented status-picker",
+                                for st in [Status::Public, Status::Unlisted] {
+                                    button {
+                                        key: "{st:?}",
+                                        class: if draft_status() == st { "on" } else { "" },
+                                        onclick: move |_| { draft_status.set(st); confirm.set(None); },
+                                        "{st.label()}"
+                                    }
+                                }
+                            }
+                            p { class: "muted small status-hint", "{draft_status().hint()}" }
+                        }
+                    }
+                }
+                match open_status.filter(|_| !has_draft) {
                     Some(Status::Draft) => rsx! { p { class: "warn", "⚠︎ 開いている記事は下書きです。サイトには出ません。公開するには、情報欄で状態を「公開」か「限定公開」にしてください。" } },
                     Some(Status::Private) => rsx! { p { class: "warn", "⚠︎ 開いている記事は非公開です。サイトには出ません (公開済みなら、この公開でサイトから消えます)。" } },
                     Some(Status::Unlisted) => rsx! { p { class: "muted", "開いている記事は限定公開です。URL を知っている人だけが読めて、一覧・フィード・検索には載りません。" } },

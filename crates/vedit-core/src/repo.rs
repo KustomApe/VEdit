@@ -6,11 +6,13 @@ use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use chrono::{DateTime, Datelike, Local};
+use serde::{Deserialize, Serialize};
 use toml_edit::DocumentMut;
 
-use crate::post::{PostDocument, Status, now_string, parse_date};
+use crate::post::{PostDocument, Status, parse_date};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum PostKind {
     Post,
     Page,
@@ -26,7 +28,7 @@ impl PostKind {
         }
     }
 
-    fn dir(self) -> &'static str {
+    pub(crate) fn dir(self) -> &'static str {
         match self {
             PostKind::Post => "content/posts",
             PostKind::Page => "content/pages",
@@ -140,22 +142,18 @@ impl Repo {
         write_atomic(path, doc.serialize().as_bytes())
     }
 
-    /// 新しい記事 (下書き) のファイルを作る。ファイル名はスラッグ。
-    pub fn create(&self, kind: PostKind, title: &str, slug: &str) -> Result<PathBuf> {
-        let slug = slug.trim();
+    /// 新しい記事のファイルを置けるか確かめて、その場所を返す。ファイル名はスラッグ。
+    pub fn check_new(&self, kind: PostKind, slug: &str) -> Result<PathBuf> {
         if !slug_is_valid(slug) {
             bail!("スラッグには /、空白、先頭の . を使えません。");
         }
-        let dir = self.dir(kind);
-        fs::create_dir_all(&dir)?;
-        let path = dir.join(format!("{slug}.md"));
+        let path = self.dir(kind).join(format!("{slug}.md"));
         if path.exists() {
             bail!("「{slug}.md」はもうあります。別のスラッグにしてください。");
         }
         if kind == PostKind::Post && self.list(kind).iter().any(|s| self.load(&s.path).is_ok_and(|d| d.slug == slug)) {
             bail!("スラッグ「{slug}」の記事はもうあります。");
         }
-        self.save(&PostDocument::new(title, &now_string(), slug), &path)?;
         Ok(path)
     }
 
@@ -229,6 +227,11 @@ pub fn write_atomic(path: &Path, data: &[u8]) -> Result<()> {
     Ok(())
 }
 
+/// `from` を `to` から参照できるようにする。
+pub(crate) fn symlink(from: &Path, to: &Path) -> Result<()> {
+    std::os::unix::fs::symlink(from, to).with_context(|| format!("{} を作れません", to.display()))
+}
+
 /// `https://example.com/2023/10/30/%e3%83%86/` → `/2023/10/30/テ/` (sitegen と同じ)
 pub fn permalink_path(link: &str) -> String {
     let after_scheme = link.split_once("://").map_or(link, |(_, r)| r);
@@ -283,7 +286,7 @@ pub fn safe_file_name(name: &str) -> String {
 }
 
 #[cfg(target_os = "macos")]
-fn trash_file(path: &Path) -> Result<()> {
+pub(crate) fn trash_file(path: &Path) -> Result<()> {
     use trash::TrashContext;
     use trash::macos::{DeleteMethod, TrashContextExtMacos};
     let mut ctx = TrashContext::default();
@@ -293,6 +296,6 @@ fn trash_file(path: &Path) -> Result<()> {
 }
 
 #[cfg(not(target_os = "macos"))]
-fn trash_file(path: &Path) -> Result<()> {
+pub(crate) fn trash_file(path: &Path) -> Result<()> {
     trash::delete(path).with_context(|| format!("{} をゴミ箱に移せません", path.display()))
 }

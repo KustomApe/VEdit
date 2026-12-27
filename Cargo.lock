@@ -5153,6 +5153,8 @@ dependencies = [
  "chrono",
  "percent-encoding",
  "pulldown-cmark",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "toml_edit 0.25.22+spec-1.1.0",

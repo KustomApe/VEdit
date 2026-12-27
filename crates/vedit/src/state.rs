@@ -5,11 +5,13 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use dioxus::core::spawn_forever;
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 use vedit_core::post::now_string;
 use vedit_core::shell::{self, Change, shell_quote};
-use vedit_core::{PostDocument, PostKind, PostSummary, Repo};
+use vedit_core::post::Status;
+use vedit_core::{DraftStore, LocalDraft, PostDocument, PostKind, PostSummary, Repo, drafts};
 
 // MARK: - 設定
 
@@ -61,6 +63,8 @@ pub struct Overrides {
     pub repo: Option<PathBuf>,
     pub deploy_command: Option<String>,
     pub dry_run_command: Option<String>,
+    /// ローカルの下書きのファイル
+    pub drafts_file: Option<PathBuf>,
     pub files: Vec<PathBuf>,
 }
 
@@ -73,6 +77,7 @@ impl Overrides {
                 "--repo" => o.repo = args.next().map(PathBuf::from),
                 "--deploy-command" => o.deploy_command = args.next(),
                 "--dry-run-command" => o.dry_run_command = args.next(),
+                "--drafts-file" => o.drafts_file = args.next().map(PathBuf::from),
                 s if s.ends_with(".md") => o.files.push(PathBuf::from(s)),
                 _ => {}
             }
@@ -113,12 +118,45 @@ pub type SharedRoots = Arc<Mutex<ProtocolRoots>>;
 
 // MARK: - 状態
 
+/// 開いている記事の保存先。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Source {
+    /// ブログのフォルダの記事ファイル
+    File(PathBuf),
+    /// ローカルの下書き (drafts.json の 1 件) の id
+    Draft(String),
+}
+
+/// 左の一覧に出すもの。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ListView {
+    Files(PostKind),
+    Drafts,
+}
+
+impl ListView {
+    pub const ALL: [ListView; 3] = [ListView::Files(PostKind::Post), ListView::Files(PostKind::Page), ListView::Drafts];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            ListView::Files(k) => k.label(),
+            ListView::Drafts => "ローカル下書き",
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct OpenPost {
-    pub path: PathBuf,
+    pub source: Source,
     pub kind: PostKind,
     /// ディスクにある内容 (最後に読み込んだ・保存した内容)
     pub saved: PostDocument,
+}
+
+impl OpenPost {
+    pub fn is_draft(&self) -> bool {
+        matches!(self.source, Source::Draft(_))
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -143,8 +181,9 @@ pub struct AppState {
     pub settings: Signal<Settings>,
     pub overrides: Signal<Overrides>,
     pub repo: Signal<Option<Repo>>,
-    pub kind: Signal<PostKind>,
+    pub view: Signal<ListView>,
     pub summaries: Signal<Vec<PostSummary>>,
+    pub drafts: Signal<Vec<LocalDraft>>,
     pub search: Signal<String>,
     pub open: Signal<Option<OpenPost>>,
     pub doc: Signal<Option<PostDocument>>,
@@ -170,8 +209,9 @@ impl AppState {
             settings: Signal::new(settings),
             overrides: Signal::new(overrides),
             repo: Signal::new(None),
-            kind: Signal::new(PostKind::Post),
+            view: Signal::new(ListView::Files(PostKind::Post)),
             summaries: Signal::new(vec![]),
+            drafts: Signal::new(vec![]),
             search: Signal::new(String::new()),
             open: Signal::new(None),
             doc: Signal::new(None),
@@ -210,6 +250,12 @@ impl AppState {
         if let Some(f) = o.files.first() {
             self.open_file(f);
         }
+    }
+
+    /// ローカルの下書きを置くファイル。
+    pub fn draft_store(&self) -> DraftStore {
+        let path = self.overrides.peek().drafts_file.clone();
+        DraftStore::new(path.unwrap_or_else(|| support_dir().join("drafts.json")))
     }
 
     pub fn deploy_command(&self) -> String {
@@ -264,23 +310,31 @@ impl AppState {
     }
 
     pub fn reload_list(mut self) {
-        let list = match &*self.repo.peek() {
-            Some(r) => r.list(*self.kind.peek()),
-            None => vec![],
+        let list = match (&*self.repo.peek(), *self.view.peek()) {
+            (Some(r), ListView::Files(kind)) => r.list(kind),
+            _ => vec![],
         };
         self.summaries.set(list);
+        self.reload_drafts();
     }
 
-    pub fn set_kind(mut self, kind: PostKind) {
-        if *self.kind.peek() != kind {
-            self.kind.set(kind);
+    fn reload_drafts(mut self) {
+        match self.draft_store().list() {
+            Ok(d) => self.drafts.set(d),
+            Err(e) => self.error.set(Some(format!("{e:#}"))),
+        }
+    }
+
+    pub fn set_view(mut self, view: ListView) {
+        if *self.view.peek() != view {
+            self.view.set(view);
             self.reload_list();
         }
     }
 
     fn reload_terms(mut self) {
         let Some(repo) = self.repo.peek().clone() else { return };
-        spawn(async move {
+        spawn_forever(async move {
             let terms = tokio::task::spawn_blocking(move || repo.known_terms()).await.unwrap_or_default();
             self.terms.set(terms);
         });
@@ -294,12 +348,21 @@ impl AppState {
             return;
         }
         let (Some(open), Some(repo)) = (self.open.peek().clone(), self.repo.peek().clone()) else { return };
-        if !open.path.exists() {
+        // 読めないだけのときは開いたままにし、無くなっていたら閉じる
+        let fresh = match &open.source {
+            Source::File(path) if !path.exists() => None,
+            Source::File(path) => Some(repo.load(path)),
+            Source::Draft(id) => match self.draft_store().list() {
+                Ok(list) => list.iter().find(|d| &d.id == id).map(LocalDraft::document),
+                Err(_) => return,
+            },
+        };
+        let Some(fresh) = fresh else {
             self.open.set(None);
             self.doc.set(None);
             return;
-        }
-        if let Ok(fresh) = repo.load(&open.path) {
+        };
+        if let Ok(fresh) = fresh {
             if fresh != open.saved {
                 self.open.set(Some(OpenPost { saved: fresh.clone(), ..open }));
                 self.doc.set(Some(fresh));
@@ -310,16 +373,21 @@ impl AppState {
 
     // MARK: 開く・保存
 
-    pub fn select(mut self, path: &Path) {
-        if self.open.peek().as_ref().is_some_and(|o| o.path == path) {
+    pub fn select(mut self, source: &Source) {
+        if self.open.peek().as_ref().is_some_and(|o| &o.source == source) {
             return;
         }
-        self.save_if_needed();
+        if !self.save_if_needed() {
+            return; // 保存できていない変更を捨てない (理由は save が出す)
+        }
         let Some(repo) = self.repo.peek().clone() else { return };
-        match repo.load(path) {
-            Ok(doc) => {
-                let kind = repo.kind_of(path);
-                self.open.set(Some(OpenPost { path: path.to_path_buf(), kind, saved: doc.clone() }));
+        let loaded = match source {
+            Source::File(path) => repo.load(path).map(|doc| (repo.kind_of(path), doc)),
+            Source::Draft(id) => self.draft_store().get(id).and_then(|d| Ok((d.kind, d.document()?))),
+        };
+        match loaded {
+            Ok((kind, doc)) => {
+                self.open.set(Some(OpenPost { source: source.clone(), kind, saved: doc.clone() }));
                 self.doc.set(Some(doc));
                 *self.editor_key.write() += 1;
             }
@@ -338,8 +406,8 @@ impl AppState {
             self.set_repo(&root, true);
         }
         let kind = Repo::new(&root).kind_of(path);
-        self.set_kind(kind);
-        self.select(path);
+        self.set_view(ListView::Files(kind));
+        self.select(&Source::File(path.to_path_buf()));
     }
 
     /// 編集されたら少し待ってから保存する。
@@ -357,11 +425,13 @@ impl AppState {
         });
     }
 
-    pub fn save_if_needed(self) {
-        let dirty = matches!((&*self.open.peek(), &*self.doc.peek()), (Some(o), Some(d)) if &o.saved != d);
-        if dirty {
+    /// 保存していない変更が残らなければ true。
+    pub fn save_if_needed(self) -> bool {
+        let dirty = || matches!((&*self.open.peek(), &*self.doc.peek()), (Some(o), Some(d)) if &o.saved != d);
+        if dirty() {
             self.save();
         }
+        !dirty()
     }
 
     pub fn save(mut self) {
@@ -377,7 +447,11 @@ impl AppState {
         if doc.status().is_live() && open.saved.status().is_live() && (doc.body != open.saved.body || doc.title != open.saved.title) {
             doc.updated = Some(now_string());
         }
-        if let Err(e) = repo.save(&doc, &open.path) {
+        let result = match &open.source {
+            Source::File(path) => repo.save(&doc, path),
+            Source::Draft(id) => self.draft_store().save(id, &doc),
+        };
+        if let Err(e) = result {
             self.error.set(Some(format!("保存できませんでした: {e:#}")));
             return;
         }
@@ -386,24 +460,30 @@ impl AppState {
             self.doc.set(Some(doc.clone()));
         }
         self.last_saved.set(Some(chrono_now_hm()));
-        if let Some(s) = self.summaries.write().iter_mut().find(|s| s.path == open.path) {
-            s.title = doc.title.clone();
-            s.status = doc.status();
-            s.date = vedit_core::post::parse_date(&doc.date);
+        match &open.source {
+            Source::File(path) => {
+                if let Some(s) = self.summaries.write().iter_mut().find(|s| &s.path == path) {
+                    s.title = doc.title.clone();
+                    s.status = doc.status();
+                    s.date = vedit_core::post::parse_date(&doc.date);
+                }
+            }
+            Source::Draft(_) => self.reload_drafts(),
         }
         self.build_site();
     }
 
+    /// 新しい記事をローカルの下書きとして作って開く。
     pub fn create_post(mut self, kind: PostKind, title: &str, slug: &str) -> bool {
         let Some(repo) = self.repo.peek().clone() else { return false };
-        self.save_if_needed();
-        match repo.create(kind, title, slug) {
-            Ok(path) => {
-                if *self.kind.peek() != kind {
-                    self.kind.set(kind);
-                }
+        if !self.save_if_needed() {
+            return false;
+        }
+        match self.draft_store().create(&repo, kind, title, slug) {
+            Ok(draft) => {
+                self.view.set(ListView::Drafts);
                 self.reload_list();
-                self.select(&path);
+                self.select(&Source::Draft(draft.id));
                 self.build_site();
                 true
             }
@@ -414,12 +494,56 @@ impl AppState {
         }
     }
 
+    /// 開いている下書きをこのまま公開できるか確かめる。できなければ理由を出す。
+    pub fn can_publish_draft(mut self, status: Status) -> bool {
+        let (Some(repo), Some(open)) = (self.repo.peek().clone(), self.open.peek().clone()) else { return false };
+        let Source::Draft(id) = &open.source else { return false };
+        if !self.save_if_needed() {
+            return false;
+        }
+        match self.draft_store().check_publish(&repo, id, status) {
+            Ok(_) => true,
+            Err(e) => {
+                self.error.set(Some(format!("この下書きは公開できません: {e:#}")));
+                false
+            }
+        }
+    }
+
+    /// 開いている下書きをブログの記事ファイルにして、そのファイルを開き直す。
+    /// 戻り値はブログのフォルダからのパス (コミットの対象)。
+    pub fn publish_open_draft(mut self, status: Status) -> Option<String> {
+        if !self.can_publish_draft(status) {
+            return None;
+        }
+        let (repo, open) = (self.repo.peek().clone()?, self.open.peek().clone()?);
+        let Source::Draft(id) = &open.source else { return None };
+        match self.draft_store().publish(&repo, id, status) {
+            Ok(path) => {
+                self.view.set(ListView::Files(open.kind));
+                self.reload_list();
+                self.select(&Source::File(path.clone()));
+                self.reload_terms();
+                self.build_site();
+                Some(path.strip_prefix(&repo.root).unwrap_or(&path).to_string_lossy().into_owned())
+            }
+            Err(e) => {
+                self.error.set(Some(format!("下書きを記事にできませんでした: {e:#}")));
+                None
+            }
+        }
+    }
+
     /// 開いている記事をゴミ箱に移す。書きかけの変更は保存しない。
     pub fn delete_open(mut self) {
         let (Some(repo), Some(open)) = (self.repo.peek().clone(), self.open.peek().clone()) else { return };
         // 待っている自動保存を止める (消したファイルを書き戻さないように)
         *self.edit_generation.write() += 1;
-        if let Err(e) = repo.trash(&open.path) {
+        let result = match &open.source {
+            Source::File(path) => repo.trash(path),
+            Source::Draft(id) => self.draft_store().trash(id),
+        };
+        if let Err(e) = result {
             self.error.set(Some(format!("{e:#}")));
             return;
         }
@@ -468,7 +592,9 @@ impl AppState {
             return;
         }
         self.build_running.set(true);
-        spawn(async move {
+        // シートの中から呼ばれても、シートを閉じたときに止まらないようにする
+        // (止まると build_running が立ったままになり、以後プレビューが更新されない)
+        spawn_forever(async move {
             loop {
                 self.build_again.set(false);
                 let Some(repo) = self.repo.peek().clone() else { break };
@@ -477,8 +603,19 @@ impl AppState {
                 }
                 let out = Self::preview_out_dir();
                 let _ = std::fs::create_dir_all(&out);
+                // ローカルの下書きがあれば、ブログに重ねたフォルダから生成する
+                let local = self.drafts.peek().clone();
+                let mut root = repo.root.clone();
+                if !local.is_empty() {
+                    root = cache_dir().join("site-root");
+                    if let Err(e) = drafts::overlay(&repo, &local, &root) {
+                        self.build_state.set(BuildState::Failed(format!("{e:#}")));
+                        break;
+                    }
+                }
                 let cmd = format!(
-                    "cargo run -q --release -p sitegen -- build --drafts --out {}",
+                    "cargo run -q --release -p sitegen -- --root {} build --drafts --out {}",
+                    shell_quote(&root.to_string_lossy()),
                     shell_quote(&out.to_string_lossy())
                 );
                 match shell::run(&cmd, &repo.root, |_| {}).await {
