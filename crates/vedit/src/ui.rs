@@ -314,6 +314,8 @@ fn Detail() -> Element {
         "編集中".to_string()
     } else if let Some(t) = state.last_saved.read().as_ref() {
         format!("保存しました {t}")
+    } else if let Some(n) = state.sync_note.read().as_ref() {
+        n.clone()
     } else {
         String::new()
     };
@@ -1120,6 +1122,10 @@ fn SettingsSheet() -> Element {
                 label { class: "check",
                     input { r#type: "checkbox", checked: s.push_on_publish, onchange: move |e| update(Box::new(move |s| s.push_on_publish = e.checked())) }
                     "公開するときに GitHub へ push する"
+                }
+                label { class: "check",
+                    input { r#type: "checkbox", checked: s.pull_on_start, onchange: move |e| update(Box::new(move |s| s.pull_on_start = e.checked())) }
+                    "起動したときに GitHub から取り込む (git pull)"
                 }
                 p { class: "muted small", "コマンドはブログのフォルダで、ログインシェル (zsh -l) から実行します。" }
                 div { class: "sheet-buttons",

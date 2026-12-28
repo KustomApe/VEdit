@@ -9,7 +9,7 @@ use dioxus::core::spawn_forever;
 use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 use vedit_core::post::now_string;
-use vedit_core::shell::{self, Change, shell_quote};
+use vedit_core::shell::{self, Change, PullOutcome, shell_quote};
 use vedit_core::post::Status;
 use vedit_core::{DraftStore, LocalDraft, PostDocument, PostKind, PostSummary, Repo, Saved, drafts};
 
@@ -24,6 +24,8 @@ pub struct Settings {
     pub deploy_command: String,
     pub dry_run_command: String,
     pub push_on_publish: bool,
+    /// 起動時に GitHub から取り込む (git pull --ff-only)
+    pub pull_on_start: bool,
     pub preview_mode: PreviewMode,
     pub show_preview: bool,
     pub show_inspector: bool,
@@ -37,6 +39,7 @@ impl Default for Settings {
             deploy_command: "make deploy".into(),
             dry_run_command: "make deploy-dry".into(),
             push_on_publish: true,
+            pull_on_start: true,
             preview_mode: PreviewMode::Site,
             show_preview: true,
             show_inspector: true,
@@ -197,6 +200,8 @@ pub struct AppState {
     /// 本文の欄を作り直すための番号 (別の記事を開いた・外で書き換わったとき)
     pub editor_key: Signal<u64>,
     pub last_saved: Signal<Option<String>>,
+    /// 起動時の GitHub からの取り込みの様子 (ツールバーに出す)
+    pub sync_note: Signal<Option<String>>,
     pub error: Signal<Option<String>>,
     pub terms: Signal<(Vec<String>, Vec<String>)>,
     pub modal: Signal<Modal>,
@@ -224,6 +229,7 @@ impl AppState {
             doc: Signal::new(None),
             editor_key: Signal::new(0),
             last_saved: Signal::new(None),
+            sync_note: Signal::new(None),
             error: Signal::new(None),
             terms: Signal::new((vec![], vec![])),
             modal: Signal::new(Modal::None),
@@ -260,6 +266,9 @@ impl AppState {
         ];
         if let Some(root) = candidates.into_iter().flatten().find(|p| Repo::is_blog_root(p)) {
             self.set_repo(&root, o.repo.is_none());
+            if self.settings.peek().pull_on_start {
+                self.pull();
+            }
         }
         if let Some(f) = o.files.first() {
             self.open_file(f);
@@ -359,6 +368,44 @@ impl AppState {
         self.reload_list();
         self.reload_terms();
         self.build_site();
+    }
+
+    /// GitHub から取り込む (fast-forward のみ)。別の Mac で書いて push した記事を読み込むため。
+    /// 取り込めたら一覧と開いている記事を読み直す。書きかけの記事とぶつかるときは git が止める。
+    pub fn pull(mut self) {
+        let Some(repo) = self.repo.peek().clone() else { return };
+        self.sync_note.set(Some("GitHub から取り込んでいます…".into()));
+        spawn(async move {
+            // ネットワークが止まっていても待ち続けないように (時間切れで git も止まる)
+            let r = tokio::time::timeout(Duration::from_secs(60), shell::pull(&repo.root)).await;
+            // 取り込んでいる間に別のフォルダを開いていたら、何もしない
+            if self.repo.peek().as_ref().map(|r| &r.root) != Some(&repo.root) {
+                self.sync_note.set(None);
+                return;
+            }
+            let fail = |e: String| format!("GitHub から取り込めませんでした。手元の記事はそのままです。\n{e}");
+            match r {
+                Ok(Ok(PullOutcome::Updated(n))) => {
+                    self.sync_note.set(Some(format!("GitHub から {n} 件の更新を取り込みました")));
+                    self.refresh_from_disk();
+                    self.reload_terms();
+                }
+                Ok(Ok(PullOutcome::UpToDate)) => self.sync_note.set(Some("GitHub と同じ状態です".into())),
+                Ok(Ok(PullOutcome::NoUpstream)) => self.sync_note.set(None),
+                Ok(Ok(PullOutcome::Failed(out))) => {
+                    self.sync_note.set(None);
+                    self.error.set(Some(fail(out)));
+                }
+                Ok(Err(e)) => {
+                    self.sync_note.set(None);
+                    self.error.set(Some(fail(format!("{e:#}"))));
+                }
+                Err(_) => {
+                    self.sync_note.set(None);
+                    self.error.set(Some(fail("60 秒たっても終わらないので中止しました (ネットワークを確認してください)。".into())));
+                }
+            }
+        });
     }
 
     pub fn choose_repo(self) {

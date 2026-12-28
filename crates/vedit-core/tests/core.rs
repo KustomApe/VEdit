@@ -205,6 +205,44 @@ async fn publish_commits_only_selected_files() {
     assert!(work.join("deployed.txt").exists());
 }
 
+/// 別の Mac で push した記事を、起動時の pull で取り込む。
+#[tokio::test]
+async fn pull_fast_forwards_from_upstream() {
+    let t = tempfile::tempdir().unwrap();
+    let q = |p: &std::path::Path| shell::shell_quote(&p.to_string_lossy());
+    let (remote, a, b) = (t.path().join("remote.git"), t.path().join("a"), t.path().join("b"));
+    let cfg = "git config user.email t@example.com && git config user.name t";
+    let setup = format!(
+        "git init -q --bare -b main {r} && git clone -q {r} {a} && cd {a} && {cfg} && mkdir -p content/posts \
+         && echo 1 > content/posts/x.md && git add -A && git commit -qm init && git push -q origin main \
+         && git clone -q {r} {b}",
+        r = q(&remote), a = q(&a), b = q(&b)
+    );
+    assert!(shell::run(&setup, t.path(), |_| {}).await.unwrap().ok());
+
+    // 取り込むものが無い
+    assert_eq!(shell::pull(&b).await.unwrap(), shell::PullOutcome::UpToDate);
+
+    // a で 2 件 push → b で取り込む
+    let push = format!("{cfg} && echo 2 > content/posts/y.md && git add -A && git commit -qm y \
+         && echo 3 > content/posts/z.md && git add -A && git commit -qm z && git push -q origin main");
+    assert!(shell::run(&push, &a, |_| {}).await.unwrap().ok());
+    assert_eq!(shell::pull(&b).await.unwrap(), shell::PullOutcome::Updated(2));
+    assert!(b.join("content/posts/z.md").exists());
+
+    // 手元で書きかけの記事を、取り込みが上書きしそうなら止める (書きかけは残る)
+    let edit = format!("{cfg} && echo 4 > content/posts/x.md && git commit -qam x && git push -q origin main");
+    assert!(shell::run(&edit, &a, |_| {}).await.unwrap().ok());
+    fs::write(b.join("content/posts/x.md"), "書きかけ\n").unwrap();
+    assert!(matches!(shell::pull(&b).await.unwrap(), shell::PullOutcome::Failed(_)));
+    assert_eq!(fs::read_to_string(b.join("content/posts/x.md")).unwrap(), "書きかけ\n");
+
+    // 追跡するブランチが無い
+    let solo = t.path().join("solo");
+    assert!(shell::run(&format!("git init -q {}", q(&solo)), t.path(), |_| {}).await.unwrap().ok());
+    assert_eq!(shell::pull(&solo).await.unwrap(), shell::PullOutcome::NoUpstream);
+}
+
 #[test]
 fn visibility_and_status() {
     // 書いていなければ公開。書き換えなければ差分は出ない

@@ -2,7 +2,11 @@
 
 ## ブログのフォルダ
 
-起動すると `~/dev/eisukenakanishi.com` があれば自動で開きます。ほかの場所なら ⌘O で選んでください。左に `content/posts/` と `content/pages/` の記事が並び、上の欄で検索、その下で状態ごとに絞り込めます。
+起動すると `~/dev/eisukenakanishi.com` があれば自動で開きます。ほかの場所なら ⌘O で選んでください。
+
+起動したときに GitHub から取り込みます (`git pull --ff-only`)。別の Mac で書いて push した記事 (`draft = true` の下書きを含む) も、そのまま続きを書けます。ローカルの下書きは Git を通らないので、取り込みとは関係ありません。取り込んだ件数はツールバーに出ます。マージはしないので、手元に push していないコミットがあって分岐しているときや、書きかけの記事を上書きしそうなときは取り込まずに知らせます (手元の記事はそのまま)。ターミナルで `git pull` などをして直してください。
+
+左に `content/posts/` と `content/pages/` の記事が並び、上の欄で検索、その下で状態ごとに絞り込めます。
 
 ## 編集
 
@@ -74,5 +78,6 @@
 | 転送のコマンド | `make deploy` |
 | 転送内容の確認のコマンド | `make deploy-dry` |
 | 公開するときに push する | オン |
+| 起動したときに GitHub から取り込む | オン |
 
 設定とローカル下書き (`drafts/`) は `~/Library/Application Support/com.kustomape.vedit/`、サイトのプレビューは `~/Library/Caches/com.kustomape.vedit/` に置きます。

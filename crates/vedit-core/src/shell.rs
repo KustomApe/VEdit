@@ -141,3 +141,34 @@ pub fn publish_steps(paths: &[String], message: &str, commit: bool, push: bool, 
     }
     steps
 }
+
+/// 起動時に GitHub から取り込んだ結果。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PullOutcome {
+    /// 追跡するリモートのブランチが無い (push 先が決まっていない)
+    NoUpstream,
+    /// 取り込むものが無かった
+    UpToDate,
+    /// 取り込んだコミットの数
+    Updated(usize),
+    /// 取り込めなかった (ネットワーク・認証・手元の変更とぶつかる・分岐しているなど)。git の出力
+    Failed(String),
+}
+
+/// 追跡しているブランチから fast-forward でだけ取り込む。マージコミットは作らず、
+/// 手元の変更を上書きしそうなときは git が止めるので、書きかけの記事は消えない。
+pub async fn pull(dir: &Path) -> Result<PullOutcome> {
+    if !run("git rev-parse --abbrev-ref --symbolic-full-name @{u}", dir, |_| {}).await?.ok() {
+        return Ok(PullOutcome::NoUpstream);
+    }
+    let before = run("git rev-parse HEAD", dir, |_| {}).await?.output.trim().to_string();
+    let r = run("git pull --ff-only --no-rebase", dir, |_| {}).await?;
+    if !r.ok() {
+        return Ok(PullOutcome::Failed(r.output.trim().to_string()));
+    }
+    let count = run(&format!("git rev-list --count {}..HEAD", shell_quote(&before)), dir, |_| {}).await?;
+    Ok(match count.output.trim().parse::<usize>().unwrap_or(0) {
+        0 => PullOutcome::UpToDate,
+        n => PullOutcome::Updated(n),
+    })
+}
