@@ -28,7 +28,20 @@ pub struct Settings {
     pub pull_on_start: bool,
     pub preview_mode: PreviewMode,
     pub show_preview: bool,
+    /// プレビューを別のウインドウに出す
+    pub preview_window: bool,
+    /// 本文の欄とプレビューを並べたときの、本文の欄の幅の割合 (0〜1)
+    pub editor_ratio: f64,
     pub show_inspector: bool,
+}
+
+impl Settings {
+    pub const MIN_RATIO: f64 = 0.2;
+    pub const MAX_RATIO: f64 = 0.8;
+
+    pub fn clamp_ratio(r: f64) -> f64 {
+        if r.is_finite() { r.clamp(Self::MIN_RATIO, Self::MAX_RATIO) } else { 0.5 }
+    }
 }
 
 impl Default for Settings {
@@ -42,13 +55,16 @@ impl Default for Settings {
             pull_on_start: true,
             preview_mode: PreviewMode::Site,
             show_preview: true,
+            preview_window: false,
+            editor_ratio: 0.5,
             show_inspector: true,
         }
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PreviewMode {
+    #[default]
     /// sitegen で生成した本物のページ (保存すると更新)
     Site,
     /// 打つたびに更新する簡易表示
@@ -205,6 +221,10 @@ pub struct AppState {
     pub error: Signal<Option<String>>,
     pub terms: Signal<(Vec<String>, Vec<String>)>,
     pub modal: Signal<Modal>,
+    /// 集中モード (本文の欄だけを出す)。次に起動したときには持ち越さない
+    pub zen: Signal<bool>,
+    /// 集中モードに入るときにフルスクリーンにしたか (出るときに戻すため)
+    pub zen_fullscreen: Signal<bool>,
     pub build_state: Signal<BuildState>,
     pub build_generation: Signal<u64>,
     build_running: Signal<bool>,
@@ -233,6 +253,8 @@ impl AppState {
             error: Signal::new(None),
             terms: Signal::new((vec![], vec![])),
             modal: Signal::new(Modal::None),
+            zen: Signal::new(false),
+            zen_fullscreen: Signal::new(false),
             build_state: Signal::new(BuildState::Idle),
             build_generation: Signal::new(0),
             build_running: Signal::new(false),

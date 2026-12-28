@@ -1,20 +1,24 @@
 //! 画面: 一覧・本文の欄・プレビュー・情報欄・各種のシート。
 
+use std::cell::RefCell;
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::rc::Rc;
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use base64_lite::decode as b64decode;
 use dioxus::desktop::tao::event::{Event, WindowEvent};
-use dioxus::desktop::{use_muda_event_handler, use_wry_event_handler};
+use dioxus::desktop::{DesktopContext, LogicalSize, WindowBuilder, use_muda_event_handler, use_wry_event_handler};
 use dioxus::prelude::*;
 use serde::Deserialize;
+use tokio::sync::{mpsc, watch};
 use vedit_core::post::{Status, display_date, now_string, parse_date};
 use vedit_core::repo::{slug_is_valid, suggest_slug};
 use vedit_core::shell::{self, Change};
 use vedit_core::{PostDocument, PostKind, preview};
 
-use crate::state::{AppState, BuildState, ListView, Modal, Phase, PreviewMode, Publisher, SharedRoots, Source, encode_path};
+use crate::state::{AppState, BuildState, ListView, Modal, Phase, PreviewMode, Publisher, Settings, SharedRoots, Source, encode_path};
 
 pub static ROOTS: OnceLock<SharedRoots> = OnceLock::new();
 
@@ -22,6 +26,7 @@ pub static ROOTS: OnceLock<SharedRoots> = OnceLock::new();
 pub fn App() -> Element {
     let state = use_context_provider(|| AppState::new(ROOTS.get().cloned().unwrap_or_default()));
     use_hook(move || state.start());
+    let desktop = use_hook(dioxus::desktop::window);
 
     // メニュー
     use_muda_event_handler(move |e| match e.id.0.as_str() {
@@ -42,6 +47,11 @@ pub fn App() -> Element {
             s.write().show_preview = v;
             s.peek().save();
         }
+        "preview-window" => toggle_preview_window(state),
+        "zen" if state.repo.peek().is_some() => toggle_zen(state, &desktop),
+        "split-left" => nudge_ratio(state, -RATIO_STEP),
+        "split-right" => nudge_ratio(state, RATIO_STEP),
+        "split-reset" => set_ratio(state, 0.5),
         "toggle-inspector" => {
             let mut s = state.settings;
             let v = !s.peek().show_inspector;
@@ -103,15 +113,29 @@ pub fn App() -> Element {
     });
 
     let has_repo = state.repo.read().is_some();
+    let zen = *state.zen.read();
+    let detached = {
+        let s = state.settings.read();
+        has_repo && s.show_preview && s.preview_window
+    };
     rsx! {
         if has_repo {
-            div { class: "app",
+            div {
+                class: if zen { "app zen" } else { "app" },
+                // 集中モードは Esc で出る (日本語入力の変換中の Esc は変換を取り消すだけ)
+                onkeydown: move |e| {
+                    if e.key() == Key::Escape && !e.is_composing() && *state.zen.peek() {
+                        e.prevent_default();
+                        toggle_zen(state, &dioxus::desktop::window());
+                    }
+                },
                 Sidebar {}
                 Detail {}
             }
         } else {
             Welcome {}
         }
+        if detached { DetachedPreview {} }
         ErrorBanner {}
         match *state.modal.read() {
             Modal::NewPost => rsx! { NewPostSheet {} },
@@ -320,6 +344,11 @@ fn Detail() -> Element {
         String::new()
     };
 
+    let inline_preview = settings.show_preview && !settings.preview_window;
+    let ratio = Settings::clamp_ratio(settings.editor_ratio);
+    let mut split_width = use_signal(|| 0.0f64);
+    let mut drag = use_signal(|| None::<(f64, f64)>);
+
     let mut toggle = move |f: fn(&mut crate::state::Settings)| {
         f(&mut state.settings.write());
         state.settings.peek().save();
@@ -334,6 +363,13 @@ fn Detail() -> Element {
                 }
                 div { class: "tools",
                     button { title: "新しい記事 (⌘N)", onclick: move |_| state.modal.set(Modal::NewPost), "＋ 新規" }
+                    if has_doc {
+                        button {
+                            title: "集中モード: 本文の欄だけにする (⇧⌘F、Esc で戻る)",
+                            onclick: move |_| toggle_zen(state, &dioxus::desktop::window()),
+                            "集中"
+                        }
+                    }
                     button {
                         class: if settings.show_preview { "toggle on" } else { "toggle" },
                         title: "プレビュー (⌥⌘P)",
@@ -359,9 +395,61 @@ fn Detail() -> Element {
             }
             if has_doc {
                 div { class: "panes",
-                    Editor {}
-                    if settings.show_preview { PreviewPane {} }
+                    div {
+                        class: "split",
+                        onresize: move |e| {
+                            if let Ok(size) = e.get_border_box_size() {
+                                split_width.set(size.width);
+                            }
+                        },
+                        div { class: "split-cell editor-cell", style: if inline_preview { "flex: {ratio} 1 0" } else { "flex: 1 1 0" },
+                            Editor {}
+                        }
+                        if inline_preview {
+                            div {
+                                class: "split-divider",
+                                title: "ドラッグ・スクロールで幅を変える (⌥⌘← / ⌥⌘→、ダブルクリックか ⌥⌘0 で同じ幅に)",
+                                onmousedown: move |e| {
+                                    e.prevent_default();
+                                    let r0 = state.settings.peek().editor_ratio;
+                                    drag.set(Some((e.client_coordinates().x, r0)));
+                                },
+                                ondoubleclick: move |_| set_ratio(state, 0.5),
+                                onwheel: move |e| {
+                                    let w = *split_width.peek();
+                                    if w <= 0.0 { return; }
+                                    let v = e.delta().strip_units();
+                                    let unit = match e.delta() {
+                                        dioxus::html::geometry::WheelDelta::Pixels(_) => 1.0,
+                                        dioxus::html::geometry::WheelDelta::Lines(_) => 16.0,
+                                        dioxus::html::geometry::WheelDelta::Pages(_) => w,
+                                    };
+                                    let d = if v.x.abs() > v.y.abs() { v.x } else { v.y } * unit;
+                                    nudge_ratio(state, d / w);
+                                },
+                            }
+                            div { class: "split-cell preview-cell", style: "flex: {1.0 - ratio} 1 0",
+                                PreviewPane {}
+                            }
+                        }
+                    }
                     if settings.show_inspector { Inspector {} }
+                }
+                // ドラッグの間は全体を覆って、プレビューの iframe にマウスを取られないようにする
+                if let Some((x0, r0)) = drag() {
+                    div {
+                        class: "split-drag",
+                        onmousemove: move |e| {
+                            let w = *split_width.peek();
+                            if w > 0.0 {
+                                set_ratio_live(state, r0 + (e.client_coordinates().x - x0) / w);
+                            }
+                        },
+                        onmouseup: move |_| {
+                            drag.set(None);
+                            state.settings.peek().save();
+                        },
+                    }
                 }
             } else {
                 div { class: "empty",
@@ -371,6 +459,41 @@ fn Detail() -> Element {
             }
         }
     }
+}
+
+/// ⌥⌘← / ⌥⌘→ で動かす幅の割合
+const RATIO_STEP: f64 = 0.05;
+
+/// 本文の欄の幅を変える (ドラッグの途中。保存はしない)。
+fn set_ratio_live(state: AppState, r: f64) -> bool {
+    let r = Settings::clamp_ratio(r);
+    let mut s = state.settings;
+    if (s.peek().editor_ratio - r).abs() < 1e-4 {
+        return false;
+    }
+    s.write().editor_ratio = r;
+    true
+}
+
+/// 本文の欄の幅を今より d だけ変える。
+fn nudge_ratio(state: AppState, d: f64) {
+    let r = state.settings.peek().editor_ratio;
+    set_ratio(state, r + d);
+}
+
+/// 本文の欄の幅を変えて、少し待って保存する (スクロールで続けて変わるので、一度にまとめる)。
+fn set_ratio(state: AppState, r: f64) {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    if !set_ratio_live(state, r) {
+        return;
+    }
+    let n = SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    dioxus::core::spawn_forever(async move {
+        tokio::time::sleep(std::time::Duration::from_millis(400)).await;
+        if SEQ.load(Ordering::Relaxed) == n {
+            state.settings.peek().save();
+        }
+    });
 }
 
 #[component]
@@ -453,59 +576,171 @@ fn MarkdownBar() -> Element {
 
 // MARK: - プレビュー
 
-#[component]
-fn PreviewPane() -> Element {
-    let mut state = use_context::<AppState>();
-    let mode = state.settings.read().preview_mode;
-    let build = state.build_state.read().clone();
-    let generation = *state.build_generation.read();
-    let dirty = state.is_dirty();
-    let mut show_log = use_signal(|| false);
+/// プレビューに出すものの一式。別ウインドウには、これを channel で送る。
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct PreviewSnapshot {
+    pub has_doc: bool,
+    pub title: String,
+    pub mode: PreviewMode,
+    pub site_src: String,
+    pub generation: u64,
+    pub build: Option<BuildState>,
+    pub dirty: bool,
+    /// 「すぐ反映」のときだけ作る
+    pub quick_html: String,
+}
 
+/// 今の状態からプレビューの中身を作る (読んだ signal が変わると、呼んだ側が作り直される)。
+fn preview_snapshot(state: AppState) -> PreviewSnapshot {
+    let mode = state.settings.read().preview_mode;
+    let generation = *state.build_generation.read();
     let site_src = {
-        let repo = state.repo.read().clone();
-        let open = state.open.read().clone();
-        match (repo, open) {
+        let repo = state.repo.read();
+        let open = state.open.read();
+        match (repo.as_ref(), open.as_ref()) {
             (Some(r), Some(o)) => format!("vedit-site://localhost{}?g={generation}", encode_path(&r.site_path(&o.saved, o.kind))),
             _ => String::new(),
         }
     };
+    let doc = state.doc.read();
+    PreviewSnapshot {
+        has_doc: doc.is_some(),
+        title: doc.as_ref().map(|d| d.title.clone()).unwrap_or_default(),
+        mode,
+        site_src,
+        generation,
+        build: Some(state.build_state.read().clone()),
+        dirty: state.is_dirty(),
+        quick_html: match (mode, doc.as_ref()) {
+            (PreviewMode::Quick, Some(d)) => preview::quick_article(d),
+            _ => String::new(),
+        },
+    }
+}
 
-    // 簡易プレビューの中身を送る
-    use_effect(move || {
-        if state.settings.read().preview_mode != PreviewMode::Quick {
-            return;
+fn set_preview_mode(state: AppState, m: PreviewMode) {
+    let mut s = state.settings;
+    s.write().preview_mode = m;
+    s.peek().save();
+}
+
+/// 集中モードに入る / 出る。入るときは本文の欄だけを残してフルスクリーンにし、
+/// 出るときは、こちらでフルスクリーンにしたときだけ元に戻す。
+fn toggle_zen(state: AppState, desktop: &DesktopContext) {
+    use dioxus::desktop::tao::window::Fullscreen;
+    let mut zen = state.zen;
+    let mut entered_fullscreen = state.zen_fullscreen;
+    if *zen.peek() {
+        zen.set(false);
+        if *entered_fullscreen.peek() {
+            desktop.window.set_fullscreen(None);
+            entered_fullscreen.set(false);
         }
-        if let Some(d) = state.doc.read().as_ref() {
-            let html = preview::quick_article(d);
-            document::eval(&format!("window.vedit && window.vedit.setQuick({})", serde_json::to_string(&html).unwrap()));
+    } else {
+        zen.set(true);
+        let already = desktop.window.fullscreen().is_some();
+        if !already {
+            desktop.window.set_fullscreen(Some(Fullscreen::Borderless(None)));
         }
-    });
+        entered_fullscreen.set(!already);
+        document::eval("setTimeout(() => { const t = document.getElementById('editor'); if (t) t.focus(); }, 50)");
+    }
+}
 
-    let mut set_mode = move |m: PreviewMode| {
-        state.settings.write().preview_mode = m;
-        state.settings.peek().save();
-    };
+/// 集中モードの下に薄く出す、字数と保存の様子。
+#[component]
+fn ZenStatus(subtitle: String) -> Element {
+    let state = use_context::<AppState>();
+    let chars = state
+        .doc
+        .read()
+        .as_ref()
+        .map(|d| d.body.chars().filter(|c| !c.is_whitespace()).count())
+        .unwrap_or(0);
+    rsx! {
+        div { class: "zen-status",
+            span { "{chars} 字" }
+            if !subtitle.is_empty() { span { "{subtitle}" } }
+            button {
+                class: "zen-exit",
+                title: "集中モードを出る (Esc / ⇧⌘F)",
+                onclick: move |_| toggle_zen(state, &dioxus::desktop::window()),
+                "Esc で戻る"
+            }
+        }
+    }
+}
 
+fn toggle_preview_window(state: AppState) {
+    let mut s = state.settings;
+    let v = !s.peek().preview_window;
+    let mut w = s.write();
+    w.preview_window = v;
+    w.show_preview = true;
+    drop(w);
+    s.peek().save();
+}
+
+/// 編集の画面の中のプレビュー。
+#[component]
+fn PreviewPane() -> Element {
+    let state = use_context::<AppState>();
+    let snap = preview_snapshot(state);
+    rsx! {
+        PreviewBody {
+            snap,
+            detached: false,
+            on_mode: move |m| set_preview_mode(state, m),
+            on_window: move |_| toggle_preview_window(state),
+        }
+    }
+}
+
+/// プレビューの見た目 (編集の画面の中と別ウインドウとで同じものを使う)。
+/// 「すぐ反映」の中身は、この部品があるウインドウの bridge.js に渡す。
+#[component]
+fn PreviewBody(snap: PreviewSnapshot, detached: bool, on_mode: EventHandler<PreviewMode>, on_window: EventHandler<()>) -> Element {
+    let mut show_log = use_signal(|| false);
+    let mode = snap.mode;
+    let quick_html = snap.quick_html.clone();
+    use_effect(use_reactive!(|mode, quick_html| {
+        if mode == PreviewMode::Quick {
+            document::eval(&format!("window.vedit && window.vedit.setQuick({})", serde_json::to_string(&quick_html).unwrap()));
+        }
+    }));
+
+    let build = snap.build.clone().unwrap_or(BuildState::Idle);
+    let generation = snap.generation;
+    let site_src = snap.site_src.clone();
     rsx! {
         div { class: "preview-pane",
             div { class: "preview-bar",
                 div { class: "segmented small",
-                    button { class: if mode == PreviewMode::Site { "on" } else { "" }, onclick: move |_| set_mode(PreviewMode::Site), "サイトの見た目" }
-                    button { class: if mode == PreviewMode::Quick { "on" } else { "" }, onclick: move |_| set_mode(PreviewMode::Quick), "すぐ反映" }
+                    button { class: if mode == PreviewMode::Site { "on" } else { "" }, onclick: move |_| on_mode.call(PreviewMode::Site), "サイトの見た目" }
+                    button { class: if mode == PreviewMode::Quick { "on" } else { "" }, onclick: move |_| on_mode.call(PreviewMode::Quick), "すぐ反映" }
                 }
-                if mode == PreviewMode::Site {
-                    match &build {
-                        BuildState::Building => rsx! { span { class: "muted", "生成中…" } },
-                        BuildState::Failed(_) => rsx! {
-                            button { class: "warn-button", onclick: move |_| show_log.toggle(), "⚠︎ 生成に失敗" }
-                        },
-                        _ if dirty => rsx! { span { class: "muted", "保存すると反映" } },
-                        _ => rsx! {},
+                div { class: "row",
+                    if mode == PreviewMode::Site {
+                        match &build {
+                            BuildState::Building => rsx! { span { class: "muted", "生成中…" } },
+                            BuildState::Failed(_) => rsx! {
+                                button { class: "warn-button", onclick: move |_| show_log.toggle(), "⚠︎ 生成に失敗" }
+                            },
+                            _ if snap.dirty => rsx! { span { class: "muted", "保存すると反映" } },
+                            _ => rsx! {},
+                        }
+                    }
+                    button {
+                        class: "icon window-button",
+                        title: if detached { "編集の画面に戻す (⇧⌥⌘P)" } else { "別ウインドウで表示 (⇧⌥⌘P)" },
+                        onclick: move |_| on_window.call(()),
+                        dangerous_inner_html: if detached { WINDOW_IN_ICON } else { WINDOW_OUT_ICON },
                     }
                 }
             }
-            if mode == PreviewMode::Site {
+            if !snap.has_doc {
+                div { class: "preview-wait", "記事を選ぶと、ここに表示します。" }
+            } else if mode == PreviewMode::Site {
                 if generation == 0 {
                     div { class: "preview-wait",
                         if let BuildState::Failed(_) = build { "サイトを生成できませんでした。" } else { "サイトを生成しています…（初回は sitegen のビルドで時間がかかります）" }
@@ -520,6 +755,179 @@ fn PreviewPane() -> Element {
                 if let BuildState::Failed(log) = &build {
                     pre { class: "build-log", onclick: move |_| show_log.set(false), "{log}" }
                 }
+            }
+        }
+    }
+}
+
+const WINDOW_OUT_ICON: &str = r#"<svg viewBox="0 0 16 16"><path d="M9 2.5h4.5V7M13.5 2.5 8 8M7 3.5H4A1.5 1.5 0 0 0 2.5 5v7A1.5 1.5 0 0 0 4 13.5h7a1.5 1.5 0 0 0 1.5-1.5V9"/></svg>"#;
+const WINDOW_IN_ICON: &str = r#"<svg viewBox="0 0 16 16"><path d="M12.5 8.5H8V4M8 8.5l5.5-5.5M7 3.5H4A1.5 1.5 0 0 0 2.5 5v7A1.5 1.5 0 0 0 4 13.5h7a1.5 1.5 0 0 0 1.5-1.5V9"/></svg>"#;
+
+// MARK: - 別ウインドウのプレビュー
+
+#[derive(Debug, Clone, Copy)]
+enum PreviewCmd {
+    SetMode(PreviewMode),
+    /// 編集の画面に戻す
+    Attach,
+    /// ウインドウが閉じられた
+    Closed,
+}
+
+/// 別ウインドウ (別の VirtualDom) に渡すもの。signal はウインドウをまたげないので channel でつなぐ。
+#[derive(Clone)]
+struct PreviewLink {
+    snap: watch::Receiver<PreviewSnapshot>,
+    scroll: watch::Receiver<f64>,
+    cmd: mpsc::UnboundedSender<PreviewCmd>,
+}
+
+/// 編集の画面の側: プレビューのウインドウを開き、中身を送り続ける。この部品が消えるとウインドウを閉じる。
+#[component]
+fn DetachedPreview() -> Element {
+    let mut state = use_context::<AppState>();
+    let (snap_tx, scroll_tx, cmd_rx, link) = use_hook(|| {
+        let (snap_tx, snap_rx) = watch::channel(PreviewSnapshot::default());
+        let (scroll_tx, scroll_rx) = watch::channel(0.0);
+        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
+        let link = PreviewLink { snap: snap_rx, scroll: scroll_rx, cmd: cmd_tx };
+        (Rc::new(snap_tx), Rc::new(scroll_tx), Rc::new(RefCell::new(Some(cmd_rx))), link)
+    });
+    let mut win = use_signal(|| None::<DesktopContext>);
+    // 編集の画面のウインドウを閉じるときは、プレビューも閉じる (閉じた知らせで設定を変えない)
+    let mut closing = use_signal(|| false);
+
+    use_hook(move || {
+        let dom = VirtualDom::new_with_props(PreviewWindow, link.clone());
+        let window = WindowBuilder::new()
+            .with_title("プレビュー — VEdit")
+            .with_inner_size(LogicalSize::new(900.0, 920.0))
+            .with_min_inner_size(LogicalSize::new(420.0, 360.0));
+        let cfg = crate::webview_config(ROOTS.get().cloned().unwrap_or_default()).with_menu(None).with_window(window);
+        let pending = dioxus::desktop::window().new_window(dom, cfg);
+        spawn(async move {
+            let ctx = pending.resolve().await;
+            win.set(Some(ctx));
+        });
+    });
+
+    use_drop(move || {
+        if let Some(ctx) = win.peek().as_ref() {
+            ctx.close();
+        }
+        document::eval("window.__veditScroll = null");
+    });
+
+    use_wry_event_handler(move |event, _| {
+        if let Event::WindowEvent { event: WindowEvent::CloseRequested, .. } = event {
+            closing.set(true);
+            if let Some(ctx) = win.peek().as_ref() {
+                ctx.close();
+            }
+        }
+    });
+
+    // 中身を送る
+    {
+        let snap_tx = snap_tx.clone();
+        use_effect(move || {
+            snap_tx.send_replace(preview_snapshot(state));
+        });
+    }
+
+    // 本文の欄のスクロールを送る
+    {
+        let scroll_tx = scroll_tx.clone();
+        use_future(move || {
+            let scroll_tx = scroll_tx.clone();
+            async move {
+                let mut ev = document::eval("window.__veditScroll = (r) => dioxus.send(r); await new Promise(() => {});");
+                while let Ok(r) = ev.recv::<f64>().await {
+                    scroll_tx.send_replace(r);
+                }
+            }
+        });
+    }
+
+    // ウインドウからの操作
+    use_future(move || {
+        let rx = cmd_rx.borrow_mut().take();
+        async move {
+            let Some(mut rx) = rx else { return };
+            while let Some(cmd) = rx.recv().await {
+                match cmd {
+                    PreviewCmd::SetMode(m) => set_preview_mode(state, m),
+                    PreviewCmd::Attach => toggle_preview_window(state),
+                    PreviewCmd::Closed if !closing() => {
+                        // 閉じたらプレビューを隠す (⌥⌘P でまた別ウインドウに出る)
+                        state.settings.write().show_preview = false;
+                        state.settings.peek().save();
+                    }
+                    PreviewCmd::Closed => {}
+                }
+            }
+        }
+    });
+
+    rsx! {}
+}
+
+/// プレビューのウインドウの中身 (別の VirtualDom で動く)。
+#[allow(non_snake_case)]
+fn PreviewWindow(link: PreviewLink) -> Element {
+    let mut snap = use_signal(|| link.snap.borrow().clone());
+    {
+        let rx = link.snap.clone();
+        use_future(move || {
+            let mut rx = rx.clone();
+            async move {
+                while rx.changed().await.is_ok() {
+                    let s = rx.borrow_and_update().clone();
+                    if *snap.peek() != s {
+                        snap.set(s);
+                    }
+                }
+            }
+        });
+    }
+    {
+        let rx = link.scroll.clone();
+        use_future(move || {
+            let mut rx = rx.clone();
+            async move {
+                loop {
+                    let r = *rx.borrow_and_update();
+                    document::eval(&format!("window.vedit && window.vedit.setQuickScroll({r})"));
+                    if rx.changed().await.is_err() {
+                        break;
+                    }
+                }
+            }
+        });
+    }
+    let cmd = link.cmd.clone();
+    {
+        let cmd = cmd.clone();
+        use_wry_event_handler(move |event, _| {
+            if let Event::WindowEvent { event: WindowEvent::CloseRequested, .. } = event {
+                let _ = cmd.send(PreviewCmd::Closed);
+            }
+        });
+    }
+    use_effect(move || {
+        let title = snap.read().title.clone();
+        let t = if title.is_empty() { "プレビュー — VEdit".to_string() } else { format!("{title} — プレビュー") };
+        dioxus::desktop::window().set_title(&t);
+    });
+
+    let (c1, c2) = (cmd.clone(), cmd);
+    rsx! {
+        div { class: "preview-window",
+            PreviewBody {
+                snap: snap(),
+                detached: true,
+                on_mode: move |m| { let _ = c1.send(PreviewCmd::SetMode(m)); },
+                on_window: move |_| { let _ = c2.send(PreviewCmd::Attach); },
             }
         }
     }

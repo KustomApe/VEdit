@@ -30,9 +30,23 @@ fn main() {
         .with_inner_size(LogicalSize::new(1480.0, 920.0))
         .with_min_inner_size(LogicalSize::new(1100.0, 640.0));
 
-    let config = Config::new()
+    let config = webview_config(proto_roots)
         .with_window(window)
         .with_menu(menu())
+        .with_custom_event_handler(|event, _| {
+            if let Event::Opened { urls } = event {
+                let mut files = OPENED_FILES.lock().unwrap();
+                files.extend(urls.iter().filter_map(|u| u.to_file_path().ok()));
+            }
+        });
+
+    dioxus::LaunchBuilder::desktop().with_cfg(config).launch(ui::App);
+}
+
+/// どのウインドウにも共通の設定 (見た目・補助の script・プレビューの URL スキーム)。
+/// プレビューを別ウインドウで開くときにも使う。
+pub fn webview_config(roots: SharedRoots) -> Config {
+    Config::new()
         .with_disable_context_menu(false)
         .with_background_color((22, 21, 20, 255))
         .with_data_directory(state::support_dir().join("webview"))
@@ -42,15 +56,7 @@ fn main() {
             "<meta charset=\"utf-8\"><style>{STYLE}</style><script>{}</script>",
             ascii_js(BRIDGE_JS)
         ))
-        .with_custom_event_handler(|event, _| {
-            if let Event::Opened { urls } = event {
-                let mut files = OPENED_FILES.lock().unwrap();
-                files.extend(urls.iter().filter_map(|u| u.to_file_path().ok()));
-            }
-        })
-        .with_custom_protocol("vedit-site", move |_id, req| site_response(&proto_roots, req.uri().path()));
-
-    dioxus::LaunchBuilder::desktop().with_cfg(config).launch(ui::App);
+        .with_custom_protocol("vedit-site", move |_id, req| site_response(&roots, req.uri().path()))
 }
 
 /// `vedit-site://localhost/パス` に、生成したサイト (なければ static/) のファイルを返す。
@@ -195,7 +201,14 @@ fn menu() -> Menu {
         true,
         &[
             &item("toggle-preview", "プレビューを表示 / 隠す", Some(Accelerator::new(Some(Modifiers::SUPER | Modifiers::ALT), Code::KeyP))),
+            &item("preview-window", "プレビューを別ウインドウで表示 / 戻す", Some(Accelerator::new(Some(Modifiers::SUPER | Modifiers::ALT | Modifiers::SHIFT), Code::KeyP))),
             &item("toggle-inspector", "情報欄を表示 / 隠す", Some(Accelerator::new(Some(Modifiers::SUPER | Modifiers::ALT), Code::KeyI))),
+            &item("zen", "集中モード", Some(Accelerator::new(Some(Modifiers::SUPER | Modifiers::SHIFT), Code::KeyF))),
+            &PredefinedMenuItem::separator(),
+            &item("split-left", "本文の欄を狭く", Some(Accelerator::new(Some(Modifiers::SUPER | Modifiers::ALT), Code::ArrowLeft))),
+            &item("split-right", "本文の欄を広く", Some(Accelerator::new(Some(Modifiers::SUPER | Modifiers::ALT), Code::ArrowRight))),
+            &item("split-reset", "本文とプレビューを同じ幅に", Some(Accelerator::new(Some(Modifiers::SUPER | Modifiers::ALT), Code::Digit0))),
+            &PredefinedMenuItem::separator(),
             &item("reload", "読み直す", Some(Accelerator::new(Some(Modifiers::SUPER), Code::KeyR))),
             &PredefinedMenuItem::separator(),
             &PredefinedMenuItem::fullscreen(Some("フルスクリーン")),
