@@ -435,6 +435,7 @@ fn Detail() -> Element {
                     }
                     if settings.show_inspector { Inspector {} }
                 }
+                if *state.zen.read() { ZenStatus { subtitle: subtitle.clone() } }
                 // ドラッグの間は全体を覆って、プレビューの iframe にマウスを取られないようにする
                 if let Some((x0, r0)) = drag() {
                     div {
