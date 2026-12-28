@@ -15,16 +15,16 @@ open dist/VEdit.app
 Command-line arguments override the settings for one run without saving them. Use them to work on a copy of the blog and keep test runs from deploying:
 
 ```sh
-open -n dist/VEdit.app --args --repo /path/to/blog-copy --drafts-file /tmp/vedit-drafts.json --deploy-command "echo deploy" --dry-run-command "echo dry"
+open -n dist/VEdit.app --args --repo /path/to/blog-copy --drafts-dir /tmp/vedit-drafts --deploy-command "echo deploy" --dry-run-command "echo dry"
 ```
 
-Always pass `--drafts-file` along with `--repo`: without it the run uses your real local drafts, and publishing one moves it into the copy.
+Create the drafts folder first (VEdit never creates it). Always pass `--drafts-dir` along with `--repo`: without it the run uses your real local drafts, and publishing one moves it into the copy.
 
 ## Architecture
 
 | Location | What belongs here |
 | --- | --- |
-| `crates/vedit-core` | Reading and writing front matter (`toml_edit`, keeping the formatting), the blog folder, local drafts (`drafts.rs`, one JSON file), preview HTML, running shell commands, the publish steps. Tests are in `tests/` |
+| `crates/vedit-core` | Reading and writing front matter (`toml_edit`, keeping the formatting), the blog folder, local drafts (`drafts.rs`, one `.md` per draft; `conflicts.rs` recovers iCloud conflict versions), preview HTML, running shell commands, the publish steps. Tests are in `tests/` |
 | `crates/vedit` | The Dioxus (WebView) app: `ui.rs` screens, `state.rs` state and actions, `main.rs` window, menus and the `vedit-site://` preview scheme, `bridge.js` helpers for the body editor |
 | `packaging/` | The app icon and the Homebrew cask template |
 | `scripts/` | Building the app, releasing, regenerating the icon |

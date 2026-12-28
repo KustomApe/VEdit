@@ -5151,6 +5151,7 @@ version = "0.2.5"
 dependencies = [
  "anyhow",
  "chrono",
+ "objc2-foundation",
  "percent-encoding",
  "pulldown-cmark",
  "serde",

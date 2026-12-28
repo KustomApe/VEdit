@@ -203,6 +203,23 @@ impl PostDocument {
         self.front.get("extra")?.get("wp_permalink")?.as_str()
     }
 
+    /// ローカルの下書きの情報 (前付けの `[vedit]`) の値。
+    pub(crate) fn draft_info(&self, key: &str) -> Option<&str> {
+        self.front.get("vedit")?.get(key)?.as_str()
+    }
+
+    pub(crate) fn set_draft_info(&mut self, key: &str, v: &str) {
+        if self.front.get("vedit").is_none_or(|t| !t.is_table_like()) {
+            self.front["vedit"] = Item::Table(Table::new());
+        }
+        self.front["vedit"][key] = value(v);
+    }
+
+    /// 記事にするときに `[vedit]` を外す。
+    pub(crate) fn clear_draft_info(&mut self) {
+        self.front.remove("vedit");
+    }
+
     pub fn serialize(&self) -> String {
         let mut doc = self.front.clone();
         set_str(&mut doc, "title", Some(&self.title));

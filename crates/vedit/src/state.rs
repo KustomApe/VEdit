@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use vedit_core::post::now_string;
 use vedit_core::shell::{self, Change, shell_quote};
 use vedit_core::post::Status;
-use vedit_core::{DraftStore, LocalDraft, PostDocument, PostKind, PostSummary, Repo, drafts};
+use vedit_core::{DraftStore, LocalDraft, PostDocument, PostKind, PostSummary, Repo, Saved, drafts};
 
 // MARK: - 設定
 
@@ -19,6 +19,8 @@ use vedit_core::{DraftStore, LocalDraft, PostDocument, PostKind, PostSummary, Re
 #[serde(default)]
 pub struct Settings {
     pub repo_path: Option<PathBuf>,
+    /// ローカルの下書きのフォルダ。None ならこの Mac の中 (default_drafts_dir)
+    pub drafts_dir: Option<PathBuf>,
     pub deploy_command: String,
     pub dry_run_command: String,
     pub push_on_publish: bool,
@@ -31,6 +33,7 @@ impl Default for Settings {
     fn default() -> Self {
         Settings {
             repo_path: None,
+            drafts_dir: None,
             deploy_command: "make deploy".into(),
             dry_run_command: "make deploy-dry".into(),
             push_on_publish: true,
@@ -53,6 +56,10 @@ pub fn support_dir() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Library/Application Support/com.kustomape.vedit")
 }
 
+fn default_drafts_dir() -> PathBuf {
+    support_dir().join("drafts")
+}
+
 pub fn cache_dir() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Library/Caches/com.kustomape.vedit")
 }
@@ -63,8 +70,8 @@ pub struct Overrides {
     pub repo: Option<PathBuf>,
     pub deploy_command: Option<String>,
     pub dry_run_command: Option<String>,
-    /// ローカルの下書きのファイル
-    pub drafts_file: Option<PathBuf>,
+    /// ローカルの下書きのフォルダ
+    pub drafts_dir: Option<PathBuf>,
     pub files: Vec<PathBuf>,
 }
 
@@ -77,7 +84,7 @@ impl Overrides {
                 "--repo" => o.repo = args.next().map(PathBuf::from),
                 "--deploy-command" => o.deploy_command = args.next(),
                 "--dry-run-command" => o.dry_run_command = args.next(),
-                "--drafts-file" => o.drafts_file = args.next().map(PathBuf::from),
+                "--drafts-dir" => o.drafts_dir = args.next().map(PathBuf::from),
                 s if s.ends_with(".md") => o.files.push(PathBuf::from(s)),
                 _ => {}
             }
@@ -123,7 +130,7 @@ pub type SharedRoots = Arc<Mutex<ProtocolRoots>>;
 pub enum Source {
     /// ブログのフォルダの記事ファイル
     File(PathBuf),
-    /// ローカルの下書き (drafts.json の 1 件) の id
+    /// ローカルの下書きの id (ファイル名から .md を除いたもの)
     Draft(String),
 }
 
@@ -238,6 +245,13 @@ impl AppState {
     /// 起動時: 引数・設定・いつもの場所の順にブログのフォルダを探す。
     pub fn start(self) {
         let o = self.overrides.peek().clone();
+        if o.drafts_dir.is_none() {
+            // 0.2.5 では 1 つの JSON ファイルにまとめていた
+            if let Err(e) = self.draft_store().import_json(&support_dir().join("drafts.json")) {
+                let mut err = self.error;
+                err.set(Some(format!("前の版の下書きを取り込めませんでした: {e:#}")));
+            }
+        }
         let candidates = [
             o.repo.clone(),
             o.files.first().and_then(|f| Repo::find_root(f)),
@@ -252,10 +266,60 @@ impl AppState {
         }
     }
 
-    /// ローカルの下書きを置くファイル。
+    /// ローカルの下書きを置くフォルダ。
     pub fn draft_store(&self) -> DraftStore {
-        let path = self.overrides.peek().drafts_file.clone();
-        DraftStore::new(path.unwrap_or_else(|| support_dir().join("drafts.json")))
+        if let Some(dir) = self.overrides.peek().drafts_dir.clone().or_else(|| self.settings.peek().drafts_dir.clone()) {
+            return DraftStore::new(dir);
+        }
+        let dir = default_drafts_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        DraftStore::new(dir)
+    }
+
+    pub fn choose_drafts_dir(self) {
+        spawn(async move {
+            let icloud = PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Library/Mobile Documents/com~apple~CloudDocs");
+            let mut dialog = rfd::AsyncFileDialog::new().set_title("下書きを置くフォルダを選んでください").set_can_create_directories(true);
+            if self.settings.peek().drafts_dir.is_none() && icloud.is_dir() {
+                dialog = dialog.set_directory(&icloud);
+            } else {
+                dialog = dialog.set_directory(self.draft_store().dir);
+            }
+            if let Some(dir) = dialog.pick_folder().await {
+                self.set_drafts_dir(Some(dir.path().to_path_buf()));
+            }
+        });
+    }
+
+    /// 下書きのフォルダを変える。None なら元の場所 (この Mac の中) に戻す。
+    /// この Mac の中にあった下書きは新しいフォルダへ移す。共有のフォルダから替えるときは、
+    /// ほかの端末から消えないように、下書きを元のフォルダに残す。
+    pub fn set_drafts_dir(mut self, dir: Option<PathBuf>) {
+        if !self.save_if_needed() {
+            return;
+        }
+        let dir = dir.filter(|d| d.canonicalize().ok() != default_drafts_dir().canonicalize().ok());
+        if let Some(d) = &dir {
+            if Repo::is_blog_root(d) || Repo::find_root(d).is_some() {
+                self.error.set(Some("ブログのフォルダの中には置けません。別のフォルダを選んでください。".into()));
+                return;
+            }
+            if self.settings.peek().drafts_dir.is_none()
+                && let Err(e) = self.draft_store().move_to(&DraftStore::new(d))
+            {
+                self.error.set(Some(format!("下書きを移せませんでした: {e:#}")));
+                return;
+            }
+        }
+        self.settings.write().drafts_dir = dir;
+        self.settings.peek().save();
+        // 開いている下書きは前のフォルダのものなので閉じる
+        if self.open.peek().as_ref().is_some_and(|o| o.is_draft()) {
+            self.open.set(None);
+            self.doc.set(None);
+        }
+        self.reload_list();
+        self.build_site();
     }
 
     pub fn deploy_command(&self) -> String {
@@ -342,6 +406,13 @@ impl AppState {
 
     /// アプリに戻ってきたとき、ほかで書き換えられたファイルを読み直す。
     pub fn refresh_from_disk(mut self) {
+        match self.draft_store().recover_conflicts() {
+            Ok(0) => {}
+            Ok(n) => self.error.set(Some(format!(
+                "ほかの端末と同時に変更された下書きがありました。両方を残したので、一覧で見比べてください ({n} 件を追加)。"
+            ))),
+            Err(e) => self.error.set(Some(format!("{e:#}"))),
+        }
         self.reload_list();
         self.build_site();
         if self.is_dirty() {
@@ -363,7 +434,8 @@ impl AppState {
             return;
         };
         if let Ok(fresh) = fresh {
-            if fresh != open.saved {
+            // 画面に出ない項目 ([extra] など) だけの変更も読み直す (古い前付けで書き戻さないように)
+            if fresh.serialize() != open.saved.serialize() {
                 self.open.set(Some(OpenPost { saved: fresh.clone(), ..open }));
                 self.doc.set(Some(fresh));
                 *self.editor_key.write() += 1;
@@ -435,7 +507,7 @@ impl AppState {
     }
 
     pub fn save(mut self) {
-        let (Some(repo), Some(open), Some(mut doc)) =
+        let (Some(repo), Some(mut open), Some(mut doc)) =
             (self.repo.peek().clone(), self.open.peek().clone(), self.doc.peek().clone())
         else {
             return;
@@ -448,12 +520,22 @@ impl AppState {
             doc.updated = Some(now_string());
         }
         let result = match &open.source {
-            Source::File(path) => repo.save(&doc, path),
-            Source::Draft(id) => self.draft_store().save(id, &doc),
+            Source::File(path) => repo.save(&doc, path).map(|()| Saved::Done),
+            Source::Draft(id) => self.draft_store().save(id, &open.saved, &doc),
         };
-        if let Err(e) = result {
-            self.error.set(Some(format!("保存できませんでした: {e:#}")));
-            return;
+        // ほかの端末で変わっていたら、こちらの変更を書いた新しい下書きに切り替える
+        let (id, why) = match result {
+            Ok(Saved::Done) => (None, ""),
+            Ok(Saved::Changed(id)) => (Some(id), "この下書きは、ほかの端末かアプリでも変更されていました。両方を残しています"),
+            Ok(Saved::Gone(id)) => (Some(id), "この下書きは、ほかで公開されたか削除されていました"),
+            Err(e) => {
+                self.error.set(Some(format!("保存できませんでした: {e:#}")));
+                return;
+            }
+        };
+        if let Some(id) = id {
+            self.error.set(Some(format!("{why}。ここでの変更は「{id}.md」に保存しました。")));
+            open.source = Source::Draft(id);
         }
         self.open.set(Some(OpenPost { saved: doc.clone(), ..open.clone() }));
         if self.doc.peek().as_ref() != Some(&doc) {
@@ -496,15 +578,18 @@ impl AppState {
 
     /// 開いている下書きをこのまま公開できるか確かめる。できなければ理由を出す。
     pub fn can_publish_draft(mut self, status: Status) -> bool {
-        let (Some(repo), Some(open)) = (self.repo.peek().clone(), self.open.peek().clone()) else { return false };
-        let Source::Draft(id) = &open.source else { return false };
-        if !self.save_if_needed() {
+        let before = self.open.peek().as_ref().map(|o| o.source.clone());
+        // ほかでも変わっていて両方を残したときは、見比べてもらうために止める (理由は save が出す)
+        if !self.save_if_needed() || self.open.peek().as_ref().map(|o| o.source.clone()) != before {
             return false;
         }
-        match self.draft_store().check_publish(&repo, id, status) {
+        let (Some(repo), Some(open)) = (self.repo.peek().clone(), self.open.peek().clone()) else { return false };
+        let Source::Draft(id) = &open.source else { return false };
+        match self.draft_store().check_publish(&repo, id, &open.saved, status) {
             Ok(_) => true,
             Err(e) => {
                 self.error.set(Some(format!("この下書きは公開できません: {e:#}")));
+                self.refresh_from_disk();
                 false
             }
         }
@@ -518,7 +603,7 @@ impl AppState {
         }
         let (repo, open) = (self.repo.peek().clone()?, self.open.peek().clone()?);
         let Source::Draft(id) = &open.source else { return None };
-        match self.draft_store().publish(&repo, id, status) {
+        match self.draft_store().publish(&repo, id, &open.saved, status) {
             Ok(path) => {
                 self.view.set(ListView::Files(open.kind));
                 self.reload_list();

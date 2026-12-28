@@ -28,6 +28,13 @@ impl PostKind {
         }
     }
 
+    pub(crate) fn key(self) -> &'static str {
+        match self {
+            PostKind::Post => "post",
+            PostKind::Page => "page",
+        }
+    }
+
     pub(crate) fn dir(self) -> &'static str {
         match self {
             PostKind::Post => "content/posts",

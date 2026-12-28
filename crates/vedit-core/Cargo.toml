@@ -15,6 +15,9 @@ tokio = { version = "1", features = ["process", "io-util", "rt", "macros", "sync
 toml_edit = "0.25"
 trash = "5.4.2"
 
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-foundation = { version = "0.3", default-features = false, features = ["std", "NSArray", "NSEnumerator", "NSError", "NSFileVersion", "NSString", "NSURL"] }
+
 [dev-dependencies]
 tempfile = "3"
 tokio = { version = "1", features = ["process", "io-util", "rt-multi-thread", "macros", "sync"] }

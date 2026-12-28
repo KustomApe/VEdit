@@ -3,7 +3,7 @@ use std::path::PathBuf;
 
 use vedit_core::post::{PostDocument, Status, Visibility};
 use vedit_core::repo::{self, PostKind, Repo};
-use vedit_core::{DraftStore, drafts, preview, shell};
+use vedit_core::{DraftStore, Saved, drafts, preview, shell};
 
 const SAMPLE: &str = r#"+++
 title = "知人向けGMO \"まとめ\""
@@ -272,70 +272,189 @@ fn trash_moves_post_to_trash() {
     assert!(!p.exists());
 }
 
+fn draft_store(t: &tempfile::TempDir) -> DraftStore {
+    let dir = t.path().join("drafts");
+    fs::create_dir_all(&dir).unwrap();
+    DraftStore::new(dir)
+}
+
 #[test]
 fn local_drafts_stay_out_of_blog_until_published() {
     let (t, r) = temp_repo();
-    let store = DraftStore::new(t.path().join("support/drafts.json"));
+    let store = draft_store(&t);
     assert!(store.list().unwrap().is_empty());
     let a = store.create(&r, PostKind::Post, "一つ目", "first").unwrap();
     let b = store.create(&r, PostKind::Page, "二つ目", "second").unwrap();
     assert!(store.create(&r, PostKind::Post, "重複", "first").is_err());
     assert_eq!(store.list().unwrap().len(), 2);
+    assert_eq!(store.path(&a.id), t.path().join("drafts/first.md"));
     assert!(r.list(PostKind::Post).is_empty() && r.list(PostKind::Page).is_empty());
 
-    let mut doc = a.document().unwrap();
+    let base = a.document().unwrap();
+    let mut doc = base.clone();
     doc.body = "\n本文 \"引用\"\n".into();
     doc.tags = vec!["Rust".into()];
-    store.save(&a.id, &doc).unwrap();
+    assert_eq!(store.save(&a.id, &base, &doc).unwrap(), Saved::Done);
     assert_eq!(store.get(&a.id).unwrap().document().unwrap(), doc);
     assert_eq!(store.get(&b.id).unwrap(), b);
 
-    let path = store.publish(&r, &a.id, Status::Unlisted).unwrap();
+    let path = store.publish(&r, &a.id, &doc, Status::Unlisted).unwrap();
     assert_eq!(path, r.dir(PostKind::Post).join("first.md"));
+    assert!(!fs::read_to_string(&path).unwrap().contains("vedit"));
     let published = r.load(&path).unwrap();
     assert_eq!(published.status(), Status::Unlisted);
     assert_eq!((&published.body, &published.tags), (&doc.body, &doc.tags));
     let left = store.list().unwrap();
     assert_eq!(left.len(), 1);
     assert_eq!(left[0].id, b.id);
-    let page = store.publish(&r, &b.id, Status::Public).unwrap();
+    let page = store.publish(&r, &b.id, &b.document().unwrap(), Status::Public).unwrap();
     assert_eq!(page, r.dir(PostKind::Page).join("second.md"));
 }
 
 #[test]
 fn publishing_draft_sets_date_and_refuses_conflicts() {
     let (t, r) = temp_repo();
-    let store = DraftStore::new(t.path().join("drafts.json"));
+    let store = draft_store(&t);
     let old = "2020-01-01T00:00:00+09:00";
     // 作ったままの日時なら、公開したときの日時になる
     let a = store.create(&r, PostKind::Post, "a", "aaa").unwrap();
-    let text = fs::read_to_string(&store.path).unwrap().replace(&a.created, old);
-    fs::write(&store.path, text).unwrap();
-    assert_ne!(store.check_publish(&r, &a.id, Status::Public).unwrap().0.date, old);
+    let file = store.path(&a.id);
+    let text = fs::read_to_string(&file).unwrap().replace(&a.document().unwrap().date, old);
+    fs::write(&file, text).unwrap();
+    let base = store.get(&a.id).unwrap().document().unwrap();
+    assert_eq!(base.date, old);
+    assert_ne!(store.check_publish(&r, &a.id, &base, Status::Public).unwrap().0.date, old);
     // 自分で決めた日時は残す
-    let mut doc = store.get(&a.id).unwrap().document().unwrap();
+    let mut doc = base.clone();
     doc.date = "2021-02-03T04:05:00+09:00".into();
-    store.save(&a.id, &doc).unwrap();
-    assert_eq!(store.check_publish(&r, &a.id, Status::Public).unwrap().0.date, doc.date);
+    store.save(&a.id, &base, &doc).unwrap();
+    assert_eq!(store.check_publish(&r, &a.id, &doc, Status::Public).unwrap().0.date, doc.date);
+    // 画面に出ている内容と違えば公開しない
+    assert!(store.publish(&r, &a.id, &base, Status::Public).is_err());
+    assert!(r.list(PostKind::Post).is_empty());
 
     // 同じ名前の記事があれば上書きせず、下書きも残す
     let existing = r.dir(PostKind::Post).join("aaa.md");
     fs::write(&existing, SAMPLE).unwrap();
-    assert!(store.publish(&r, &a.id, Status::Public).is_err());
+    assert!(store.publish(&r, &a.id, &doc, Status::Public).is_err());
     assert_eq!(fs::read_to_string(&existing).unwrap(), SAMPLE);
     assert_eq!(store.list().unwrap().len(), 1);
 }
 
 #[test]
-fn unreadable_draft_file_is_not_overwritten() {
+fn draft_changed_elsewhere_is_not_overwritten() {
     let (t, r) = temp_repo();
-    let store = DraftStore::new(t.path().join("drafts.json"));
+    let store = draft_store(&t);
+    let a = store.create(&r, PostKind::Page, "a", "aaa").unwrap();
+    let base = a.document().unwrap();
+    let mut mine = base.clone();
+    mine.body = "こちら".into();
+
+    // 画面に出ない項目だけの変更でも上書きしない
+    let theirs = fs::read_to_string(store.path("aaa")).unwrap().replace("[vedit]", "[extra]\nx = 1\n\n[vedit]");
+    fs::write(store.path("aaa"), &theirs).unwrap();
+    assert_eq!(store.save("aaa", &base, &mine).unwrap(), Saved::Changed("aaa-2".into()));
+    assert_eq!(fs::read_to_string(store.path("aaa")).unwrap(), theirs);
+    let copy = store.get("aaa-2").unwrap();
+    assert_eq!((copy.kind, copy.document().unwrap()), (PostKind::Page, mine.clone()));
+
+    // 改行コードだけの違いは変更とみなさない
+    fs::write(store.path("aaa-2"), mine.serialize().replace('\n', "\r\n")).unwrap();
+    let mut next = mine.clone();
+    next.title = "b".into();
+    assert_eq!(store.save("aaa-2", &mine, &next).unwrap(), Saved::Done);
+
+    // ほかで消されていても、書いたものは残す
+    fs::remove_file(store.path("aaa-2")).unwrap();
+    assert_eq!(store.save("aaa-2", &next, &mine).unwrap(), Saved::Gone("aaa-2".into()));
+    assert_eq!(store.get("aaa-2").unwrap().document().unwrap(), mine);
+}
+
+#[test]
+fn unreadable_drafts_and_missing_folder() {
+    let (t, r) = temp_repo();
+    let store = draft_store(&t);
+    // 読めないファイルがあっても、ほかの下書きは使える
+    fs::write(store.path("memo"), "前付けのないメモ").unwrap();
+    fs::write(store.dir.join(".x.md.vedit-tmp"), "x").unwrap();
+    fs::write(store.dir.join("note.txt"), "x").unwrap();
+    store.create(&r, PostKind::Post, "a", "aaa").unwrap();
+    let list = store.list().unwrap();
+    assert_eq!(list.len(), 2);
+    assert!(list.iter().any(|d| d.id == "memo" && d.document().is_err()));
+    // 見えないフォルダを勝手に作らない
+    let gone = DraftStore::new(t.path().join("unmounted"));
+    assert!(gone.list().is_err());
+    let doc = list.iter().find(|d| d.id == "aaa").unwrap().document().unwrap();
+    assert!(gone.save("aaa", &doc, &doc).is_err());
+    assert!(!gone.dir.exists());
+}
+
+#[test]
+fn moving_drafts_keeps_both_on_name_clash() {
+    let (t, r) = temp_repo();
+    let store = draft_store(&t);
+    store.create(&r, PostKind::Post, "a", "aaa").unwrap();
+    store.create(&r, PostKind::Post, "b", "bbb").unwrap();
+    assert_eq!(store.move_to(&store).unwrap(), 0);
+    assert_eq!(store.list().unwrap().len(), 2);
+    let to = DraftStore::new(t.path().join("cloud"));
+    assert!(store.move_to(&to).is_err());
+    assert_eq!(store.list().unwrap().len(), 2);
+    fs::create_dir(&to.dir).unwrap();
+    fs::write(to.path("aaa"), SAMPLE).unwrap();
+    fs::copy(store.path("bbb"), to.path("bbb")).unwrap(); // 前に途中まで移したもの
+    assert_eq!(store.move_to(&to).unwrap(), 2);
+    assert!(store.list().unwrap().is_empty());
+    assert_eq!(fs::read_to_string(to.path("aaa")).unwrap(), SAMPLE);
+    assert_eq!(to.get("aaa-2").unwrap().document().unwrap().title, "a");
+    assert_eq!(to.list().unwrap().len(), 3);
+}
+
+#[test]
+fn imports_drafts_json() {
+    let (t, r) = temp_repo();
+    let store = draft_store(&t);
+    let file = t.path().join("drafts.json");
+    assert_eq!(store.import_json(&file).unwrap(), 0);
     for bad in ["{ broken", r#"{"version": 99, "drafts": []}"#] {
-        fs::write(&store.path, bad).unwrap();
-        assert!(store.list().is_err());
-        assert!(store.create(&r, PostKind::Post, "a", "aaa").is_err());
-        assert_eq!(fs::read_to_string(&store.path).unwrap(), bad);
+        fs::write(&file, bad).unwrap();
+        assert!(store.import_json(&file).is_err());
+        assert_eq!(fs::read_to_string(&file).unwrap(), bad);
     }
+    let created = "2026-12-28T10:00:00+09:00";
+    let text = |slug: &str| PostDocument::new("題", created, slug).serialize();
+    let draft = |id: &str, kind: &str, modified: &str, text: &str| {
+        serde_json::json!({ "id": id, "kind": kind, "created": created, "modified": modified, "text": text })
+    };
+    let json = serde_json::json!({ "version": 1, "drafts": [
+        draft("1", "post", "2026-12-28T12:00:00+09:00", &text("new")),
+        draft("2", "page", "2026-12-28T11:00:00+09:00", &text("old")),
+        draft("3", "post", "2026-12-28T10:30:00+09:00", "壊れた中身"),
+    ]})
+    .to_string();
+    // 途中で止まってやり直しても増えない
+    for _ in 0..2 {
+        fs::write(&file, &json).unwrap();
+        assert_eq!(store.import_json(&file).unwrap(), 3);
+        assert!(!file.exists());
+    }
+    assert_eq!(fs::read_to_string(t.path().join("drafts.json.bak")).unwrap(), json);
+    assert!(t.path().join("drafts.json.bak2").exists());
+    let list = store.list().unwrap();
+    assert_eq!(list.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(), ["new", "old", "3"]);
+    assert_eq!(list[1].kind, PostKind::Page);
+    let doc = list[0].document().unwrap();
+    assert_ne!(store.check_publish(&r, "new", &doc, Status::Public).unwrap().0.date, created);
+}
+
+#[test]
+fn no_conflicts_on_plain_files() {
+    let (t, r) = temp_repo();
+    let store = draft_store(&t);
+    store.create(&r, PostKind::Post, "a", "aaa").unwrap();
+    assert_eq!(store.recover_conflicts().unwrap(), 0);
+    assert_eq!(store.list().unwrap().len(), 1);
 }
 
 #[test]
@@ -345,8 +464,12 @@ fn overlay_adds_drafts_without_touching_blog() {
     fs::write(t.path().join("content/taxonomies.toml"), "").unwrap();
     fs::create_dir_all(t.path().join("static/images")).unwrap();
     fs::write(t.path().join("static/images/x.png"), [1]).unwrap();
-    let store = DraftStore::new(t.path().join("drafts.json"));
+    let store = draft_store(&t);
     store.create(&r, PostKind::Post, "下書き", "draft").unwrap();
+    // 同じ URL になるものと読めないものは出さない (sitegen が止まるため)
+    fs::copy(store.path("draft"), store.path("draft-2")).unwrap();
+    fs::write(store.path("same-as-post"), SAMPLE).unwrap();
+    fs::write(store.path("memo"), "メモ").unwrap();
     let dir = t.path().join("cache/root");
     // 2 回目は作り直す。元のファイルは消えない
     for _ in 0..2 {
@@ -356,6 +479,7 @@ fn overlay_adds_drafts_without_touching_blog() {
     assert!(dir.join("static/images/x.png").exists() && dir.join("content/taxonomies.toml").exists());
     assert_eq!(r.list(PostKind::Post).len(), 1);
     assert!(t.path().join("static/images/x.png").exists());
+    assert_eq!(store.list().unwrap().len(), 4);
 }
 
 /// ゴミ箱にファイルが残るので、ふだんは走らせない。
@@ -363,7 +487,7 @@ fn overlay_adds_drafts_without_touching_blog() {
 #[ignore]
 fn trash_removes_only_that_draft() {
     let (t, r) = temp_repo();
-    let store = DraftStore::new(t.path().join("drafts.json"));
+    let store = draft_store(&t);
     let a = store.create(&r, PostKind::Post, "消す", "vedit-trash-draft").unwrap();
     store.create(&r, PostKind::Post, "残す", "keep").unwrap();
     store.trash(&a.id).unwrap();

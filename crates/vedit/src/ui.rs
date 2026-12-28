@@ -127,7 +127,7 @@ fn reveal(state: AppState) {
     if let Some(o) = state.open.peek().as_ref() {
         let path = match &o.source {
             Source::File(path) => path.clone(),
-            Source::Draft(_) => state.draft_store().path,
+            Source::Draft(id) => state.draft_store().path(id),
         };
         let _ = std::process::Command::new("open").arg("-R").arg(path).spawn();
     }
@@ -187,6 +187,8 @@ fn Sidebar() -> Element {
         .map(|s| (Source::File(s.path.clone()), s.clone()))
         .collect();
     // ローカルの下書き (id・種類・題・最後に保存した日・読めない理由)
+    let title_of = |d: &vedit_core::LocalDraft| d.document().map(|x| x.title).unwrap_or_default();
+    let titles: Vec<String> = state.drafts.read().iter().map(title_of).collect();
     let drafts: Vec<_> = state
         .drafts
         .read()
@@ -195,10 +197,14 @@ fn Sidebar() -> Element {
         .map(|d| {
             let (title, error) = match d.document() {
                 Ok(doc) => (doc.title, None),
-                Err(e) => (String::new(), Some(format!("{e:#}"))),
+                Err(e) => (format!("{}.md", d.id), Some(format!("{e:#}"))),
             };
+            let mut saved = d.modified.format("%Y/%m/%d %H:%M").to_string();
+            // 同じ題が並ぶとき (両方を残したときなど) は、ファイル名で見分けられるようにする
+            if titles.iter().filter(|t| **t == title).count() > 1 {
+                saved = format!("{saved}  {}.md", d.id);
+            }
             let title = if title.is_empty() { "(タイトルなし)".to_string() } else { title };
-            let saved = parse_date(&d.modified).map(|t| t.format("%Y/%m/%d %H:%M").to_string()).unwrap_or_default();
             (Source::Draft(d.id.clone()), d.id.clone(), d.kind, title, saved, error)
         })
         .filter(|d| q.is_empty() || d.3.to_lowercase().contains(&q))
@@ -243,7 +249,7 @@ fn Sidebar() -> Element {
             ul { class: "post-list",
                 if view == ListView::Drafts && count == 0 {
                     p { class: "muted small list-empty",
-                        if q.is_empty() { "この Mac にだけある下書きです。「＋ 新規」で作ると、ここに入ります。" } else { "見つかりません。" }
+                        if q.is_empty() { "公開するまでブログに入らない下書きです。「＋ 新規」で作ると、ここに入ります。" } else { "見つかりません。" }
                     }
                 }
                 for (source, id, kind, title, saved, error) in drafts {
@@ -377,17 +383,20 @@ fn Editor() -> Element {
     rsx! {
         div { class: "editor-pane",
             MarkdownBar {}
-            textarea {
-                key: "{key}",
-                id: "editor",
-                spellcheck: "false",
-                autocomplete: "off",
-                initial_value: "{initial}",
-                oninput: move |e| {
-                    if let Some(d) = state.doc.write().as_mut() {
-                        d.body = e.value();
-                    }
-                },
+            // key は繰り返しの中でだけ効く。無いと、一度打った欄に前の記事の本文が残る
+            for key in [key] {
+                textarea {
+                    key: "{key}",
+                    id: "editor",
+                    spellcheck: "false",
+                    autocomplete: "off",
+                    initial_value: "{initial}",
+                    oninput: move |e| {
+                        if let Some(d) = state.doc.write().as_mut() {
+                            d.body = e.value();
+                        }
+                    },
+                }
             }
         }
     }
@@ -556,7 +565,7 @@ fn Inspector() -> Element {
             if !slug_is_valid(&doc.slug) { p { class: "warn small", "スラッグに / や空白は使えません" } }
             div { class: "field-label", "状態" }
             if is_draft {
-                p { class: "small status-hint", "ローカルの下書き。この Mac にだけあります。「公開…」を押すと記事になってサイトに出ます。" }
+                p { class: "small status-hint", "ローカルの下書き。まだブログには入っていません。「公開…」を押すと記事になってサイトに出ます。" }
             } else {
                 div { class: "segmented status-picker",
                     for st in Status::ALL {
@@ -647,7 +656,7 @@ fn Inspector() -> Element {
 fn source_name(state: &AppState, source: &Source) -> String {
     let path = match source {
         Source::File(path) => path.clone(),
-        Source::Draft(_) => state.draft_store().path,
+        Source::Draft(id) => state.draft_store().path(id),
     };
     path.file_name().unwrap_or_default().to_string_lossy().into_owned()
 }
@@ -802,13 +811,9 @@ fn DeleteSheet() -> Element {
             div { class: "sheet",
                 h2 { if is_draft { "下書きを削除" } else { "記事を削除" } }
                 p { "「{title}」をゴミ箱に移します。" }
-                if !is_draft { p { class: "muted small mono", "{file}" } }
+                p { class: "muted small mono", "{file}" }
                 ul { class: "notes small",
-                    if is_draft {
-                        li { "内容は .md のファイルとしてゴミ箱に入ります。一覧には自動では戻せません。" }
-                    } else {
-                        li { "Finder のゴミ箱から「戻す」で元に戻せます。" }
-                    }
+                    li { "Finder のゴミ箱から「戻す」で元に戻せます。" }
                     if was_live {
                         li { "サイトに出ている記事です。次に「公開」すると、サイトからも消えます。" }
                     }
@@ -1057,11 +1062,25 @@ fn LogView(lines: Vec<String>) -> Element {
 
 // MARK: - 設定
 
+/// 長いパスを Finder での呼び方に近い形にする。
+fn short_path(p: &std::path::Path) -> String {
+    let home = PathBuf::from(std::env::var("HOME").unwrap_or_default());
+    if let Ok(rest) = p.strip_prefix(home.join("Library/Mobile Documents/com~apple~CloudDocs")) {
+        return format!("iCloud Drive/{}", rest.display());
+    }
+    if p.starts_with(crate::state::support_dir()) {
+        return "この Mac の中".into();
+    }
+    p.strip_prefix(&home).map_or_else(|_| p.display().to_string(), |r| format!("~/{}", r.display()))
+}
+
 #[component]
 fn SettingsSheet() -> Element {
     let mut state = use_context::<AppState>();
     let s = state.settings.read().clone();
     let repo_path = state.repo.read().as_ref().map(|r| r.root.display().to_string()).unwrap_or("未設定".into());
+    let drafts_dir = state.draft_store().dir;
+    let drafts_path = short_path(&drafts_dir);
     let mut update = move |f: Box<dyn FnOnce(&mut crate::state::Settings)>| {
         f(&mut state.settings.write());
         state.settings.peek().save();
@@ -1074,6 +1093,22 @@ fn SettingsSheet() -> Element {
                     div { class: "row",
                         span { class: "mono small grow", "{repo_path}" }
                         button { onclick: move |_| state.choose_repo(), "変更…" }
+                    }
+                }
+                label { "ローカル下書きのフォルダ"
+                    div { class: "row",
+                        span { class: "mono small grow", title: "{drafts_dir.display()}", "{drafts_path}" }
+                        if s.drafts_dir.is_some() {
+                            button { onclick: move |_| state.set_drafts_dir(None), "この Mac の中に戻す" }
+                        }
+                        button { onclick: move |_| state.choose_drafts_dir(), "変更…" }
+                    }
+                }
+                p { class: "muted small",
+                    if s.drafts_dir.is_some() {
+                        "フォルダを変えても、今の下書きはこのフォルダに残ります (ほかの端末から消さないため)。"
+                    } else {
+                        "iCloud Drive のフォルダにすると、ほかの端末と共有できます。今の下書きは新しいフォルダへ移します。"
                     }
                 }
                 label { "転送のコマンド"
