@@ -47,7 +47,8 @@ pub fn App() -> Element {
             s.write().show_preview = v;
             s.peek().save();
         }
-        "preview-window" => toggle_preview_window(state),
+        // 集中モードでは編集の画面のプレビューが隠れているので、戻すと消えたように見える。切り替えない
+        "preview-window" if !*state.zen.peek() => toggle_preview_window(state),
         "zen" if state.repo.peek().is_some() => toggle_zen(state, &desktop),
         "split-left" => nudge_ratio(state, -RATIO_STEP),
         "split-right" => nudge_ratio(state, RATIO_STEP),
