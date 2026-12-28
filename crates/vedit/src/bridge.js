@@ -156,6 +156,12 @@
       if (f && f.contentWindow) f.contentWindow.postMessage({ html: this.quickHtml, scroll: this.quickScroll }, '*');
     },
     setQuick(html) { this.quickHtml = html; this.postQuick(); },
+    // 別ウインドウのプレビューに、本文の欄のスクロール位置 (0〜1) を合わせる
+    setQuickScroll(r) {
+      this.quickScroll = r;
+      const f = document.getElementById('quick');
+      if (f && f.contentWindow) f.contentWindow.postMessage({ scroll: r }, '*');
+    },
   };
 
   // 簡易プレビューが読み込まれたら中身を送る
@@ -185,9 +191,9 @@
     const t = e.target;
     if (!t || t.id !== 'editor') return;
     const max = t.scrollHeight - t.clientHeight;
-    window.vedit.quickScroll = max > 0 ? t.scrollTop / max : 0;
-    const f = document.getElementById('quick');
-    if (f && f.contentWindow) f.contentWindow.postMessage({ scroll: window.vedit.quickScroll }, '*');
+    window.vedit.setQuickScroll(max > 0 ? t.scrollTop / max : 0);
+    // プレビューが別ウインドウにあるときは Rust に渡して、そちらに送ってもらう
+    if (window.__veditScroll) window.__veditScroll(window.vedit.quickScroll);
   }, true);
 
   // 画像は Rust に送って static/ に保存してもらい、返ってきた Markdown を挿入する
