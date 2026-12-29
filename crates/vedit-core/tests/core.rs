@@ -1,9 +1,9 @@
 use std::fs;
 use std::path::PathBuf;
 
-use vedit_core::post::{PostDocument, Status, Visibility};
+use vedit_core::post::{PostDocument, Schedule, Status, Visibility, parse_date};
 use vedit_core::repo::{self, PostKind, Repo};
-use vedit_core::{DraftStore, Saved, drafts, preview, shell};
+use vedit_core::{DraftStore, Saved, drafts, preview, schedule, shell};
 
 const SAMPLE: &str = r#"+++
 title = "知人向けGMO \"まとめ\""
@@ -552,4 +552,128 @@ fn trash_removes_only_that_draft() {
     store.create(&r, PostKind::Post, "残す", "keep").unwrap();
     store.trash(&a.id).unwrap();
     assert_eq!(store.list().unwrap().len(), 1);
+}
+
+#[test]
+fn schedule_round_trips_in_draft_front_matter() {
+    let (t, r) = temp_repo();
+    let store = draft_store(&t);
+    let a = store.create(&r, PostKind::Post, "予約", "yoyaku").unwrap();
+    let base = a.document().unwrap();
+    assert_eq!(base.schedule, None);
+
+    let mut doc = base.clone();
+    doc.date = "2030-01-02T09:00:00+09:00".into();
+    doc.schedule = Some(Schedule::new(&doc.date, Status::Unlisted));
+    assert_ne!(doc, base, "予約を変えたら保存が要る");
+    store.save(&a.id, &base, &doc).unwrap();
+    let text = fs::read_to_string(store.path(&a.id)).unwrap();
+    assert!(text.contains("publish_at = \"2030-01-02T09:00:00+09:00\""), "{text}");
+    assert!(text.contains("publish_status = \"unlisted\""), "{text}");
+    let back = store.get(&a.id).unwrap().document().unwrap();
+    assert_eq!(back, doc);
+    // kind と created は残る
+    assert_eq!(store.get(&a.id).unwrap().kind, PostKind::Post);
+    assert!(text.contains("created ="));
+
+    // 取り消すと消える
+    let mut cancel = back.clone();
+    cancel.schedule = None;
+    store.save(&a.id, &back, &cancel).unwrap();
+    let text = fs::read_to_string(store.path(&a.id)).unwrap();
+    assert!(!text.contains("publish_"), "{text}");
+    assert!(text.contains("created ="));
+
+    assert!(PostDocument::parse("+++\ntitle = \"a\"\ndate = \"x\"\nslug = \"a\"\n[vedit]\npublish_at = \"いつか\"\n+++\n").is_err());
+}
+
+#[test]
+fn due_drafts_skip_future_and_failed() {
+    let (t, r) = temp_repo();
+    let store = draft_store(&t);
+    let now = parse_date("2030-01-02T09:00:00+09:00").unwrap();
+    let set = |slug: &str, at: &str, error: Option<&str>| {
+        let d = store.create(&r, PostKind::Post, slug, slug).unwrap();
+        let base = d.document().unwrap();
+        let mut doc = base.clone();
+        doc.schedule = Some(Schedule { at: at.into(), status: Status::Public, error: error.map(Into::into) });
+        store.save(&d.id, &base, &doc).unwrap();
+    };
+    set("later", "2030-01-02T09:01:00+09:00", None);
+    set("second", "2030-01-02T08:59:00+09:00", None);
+    set("first", "2030-01-01T23:00:00+00:00", None);
+    set("failed", "2030-01-01T00:00:00+09:00", Some("だめ"));
+    store.create(&r, PostKind::Post, "plain", "plain").unwrap();
+    let due: Vec<String> = store.due(now).unwrap().into_iter().map(|(d, _)| d.id).collect();
+    assert_eq!(due, ["first", "second"]);
+}
+
+/// 予約の時刻を過ぎた下書きを、記事にしてコミット・push・転送する。
+#[tokio::test]
+async fn run_due_publishes_and_commits_only_scheduled_posts() {
+    let t = tempfile::tempdir().unwrap();
+    let q = |p: &std::path::Path| shell::shell_quote(&p.to_string_lossy());
+    let (remote, work) = (t.path().join("remote.git"), t.path().join("work"));
+    let setup = format!(
+        "git init -q --bare -b main {r} && git clone -q {r} {w} && cd {w} && git config user.email t@example.com \
+         && git config user.name t && mkdir -p content/posts && printf 'base_url = \"x\"\\n' > site.toml \
+         && echo a > content/posts/a.md && git add -A && git commit -qm init && git push -q origin main",
+        r = q(&remote), w = q(&work)
+    );
+    assert!(shell::run(&setup, t.path(), |_| {}).await.unwrap().ok());
+    let r = Repo::new(&work);
+    let store = draft_store(&t);
+    let opts = schedule::Options { push: true, deploy: Some("echo ok > deployed.txt".into()), lock: t.path().join("lock") };
+
+    // 予約なし・未来の予約だけなら、何もしない (Git にも触らない)
+    store.create(&r, PostKind::Post, "ただの下書き", "plain").unwrap();
+    let future = store.create(&r, PostKind::Post, "未来", "future").unwrap();
+    let base = future.document().unwrap();
+    let mut doc = base.clone();
+    doc.schedule = Some(Schedule::new("2999-01-01T00:00:00+09:00", Status::Public));
+    store.save(&future.id, &base, &doc).unwrap();
+    assert!(schedule::run_due(&r, &store, &opts, |_| {}).await.unwrap().is_empty());
+    assert!(!work.join("deployed.txt").exists());
+
+    // 時刻を過ぎた予約と、手元の関係ない変更
+    let due = store.create(&r, PostKind::Post, "予約した記事", "due").unwrap();
+    let base = due.document().unwrap();
+    let mut doc = base.clone();
+    doc.date = "2020-05-06T07:08:00+09:00".into();
+    doc.schedule = Some(Schedule::new(&doc.date, Status::Unlisted));
+    store.save(&due.id, &base, &doc).unwrap();
+    // スラッグがぶつかる予約は失敗として下書きに残す
+    fs::write(work.join("content/posts/clash.md"), "+++\ntitle = \"c\"\ndate = \"2020-01-01T00:00:00+09:00\"\nslug = \"clash\"\n+++\n").unwrap();
+    let clash = store.create(&r, PostKind::Post, "ぶつかる", "clash2").unwrap();
+    let base = clash.document().unwrap();
+    let mut cdoc = base.clone();
+    cdoc.slug = "clash".into();
+    cdoc.schedule = Some(Schedule::new("2020-01-01T00:00:00+09:00", Status::Public));
+    store.save(&clash.id, &base, &cdoc).unwrap();
+    fs::write(work.join("content/posts/a.md"), "書きかけ\n").unwrap();
+
+    let mut log = vec![];
+    let report = schedule::run_due(&r, &store, &opts, |l| log.push(l)).await.unwrap();
+    assert_eq!(report.published, [("予約した記事".to_string(), "content/posts/due.md".to_string())], "{log:?}");
+    assert_eq!(report.failed.len(), 1);
+    assert_eq!(report.step_error, None, "{log:?}");
+
+    let post = r.load(&work.join("content/posts/due.md")).unwrap();
+    assert_eq!((post.status(), post.date.as_str(), post.schedule.clone()), (Status::Unlisted, "2020-05-06T07:08:00+09:00", None));
+    assert!(!fs::read_to_string(work.join("content/posts/due.md")).unwrap().contains("vedit"));
+    let left: Vec<String> = store.list().unwrap().into_iter().map(|d| d.id).collect();
+    assert!(!left.contains(&"due".to_string()) && left.contains(&"clash2".to_string()));
+    let failed = store.get("clash2").unwrap().document().unwrap();
+    assert!(failed.schedule.unwrap().error.is_some());
+
+    let pushed = shell::run(&format!("git --git-dir={} log -1 --name-only --format=%s main", q(&remote)), &work, |_| {}).await.unwrap();
+    assert!(pushed.output.contains("予約投稿: 記事「予約した記事」を公開"), "{}", pushed.output);
+    assert!(pushed.output.contains("due.md") && !pushed.output.contains("a.md"), "{}", pushed.output);
+    assert!(work.join("deployed.txt").exists());
+    assert_eq!(fs::read_to_string(work.join("content/posts/a.md")).unwrap(), "書きかけ\n");
+
+    // 失敗した予約はもう実行しない
+    fs::remove_file(work.join("deployed.txt")).unwrap();
+    assert!(schedule::run_due(&r, &store, &opts, |_| {}).await.unwrap().is_empty());
+    assert!(!work.join("deployed.txt").exists());
 }

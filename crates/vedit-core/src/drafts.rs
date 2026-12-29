@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use anyhow::{Context, Result, anyhow, bail};
-use chrono::{DateTime, Local};
+use chrono::{DateTime, FixedOffset, Local};
 use serde::Deserialize;
 
 use crate::post::{PostDocument, Status, now_string, parse_date};
@@ -182,6 +182,29 @@ impl DraftStore {
             return Err(e).with_context(|| format!("{} を消せません", self.path(id).display()));
         }
         Ok(path)
+    }
+
+    /// 予約の時刻を過ぎた下書き (古い予約から順)。読めない下書きと、前回失敗したものは除く。
+    pub fn due(&self, now: DateTime<FixedOffset>) -> Result<Vec<(LocalDraft, PostDocument)>> {
+        let mut out: Vec<_> = self
+            .list()?
+            .into_iter()
+            .filter_map(|d| {
+                let doc = d.document().ok()?;
+                doc.schedule.as_ref().is_some_and(|s| s.is_due(now)).then_some((d, doc))
+            })
+            .collect();
+        out.sort_by_key(|(_, doc)| doc.schedule.as_ref().and_then(|s| parse_date(&s.at)));
+        Ok(out)
+    }
+
+    /// 予約投稿に失敗した理由を下書きに書く。予約し直すまで、もう実行しない。
+    pub fn mark_failed(&self, id: &str, base: &PostDocument, why: &str) -> Result<()> {
+        let mut doc = base.clone();
+        if let Some(s) = doc.schedule.as_mut() {
+            s.error = Some(why.to_string());
+        }
+        self.save(id, base, &doc).map(|_| ())
     }
 
     /// 同じ内容のファイルがもうあれば何もしない (途中で止まった移動をやり直しても増えないように)。

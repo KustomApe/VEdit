@@ -6,6 +6,7 @@ pub mod drafts;
 pub mod post;
 pub mod preview;
 pub mod repo;
+pub mod schedule;
 pub mod shell;
 
 pub use drafts::{DraftStore, LocalDraft, Saved};

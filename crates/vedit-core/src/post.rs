@@ -4,7 +4,7 @@
 //! 書き方 (引用符の種類・空白) は元のまま残るので、開いて保存しただけでは差分が出ない。
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, FixedOffset, Local};
+use chrono::{DateTime, FixedOffset, Local, NaiveDateTime, TimeZone};
 use toml_edit::{Array, DocumentMut, Item, Table, value};
 
 /// 公開範囲 (前付けの `visibility`)。書かなければ公開。sitegen の Visibility と同じ。
@@ -64,6 +64,29 @@ impl Status {
     }
 }
 
+/// ローカルの下書きの予約投稿 (前付けの `[vedit]` の `publish_at`・`publish_status`・`publish_error`)。
+/// 記事にするときに `[vedit]` ごと外すので、ブログの記事ファイルには残らない。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Schedule {
+    /// 公開する日時 (RFC 3339)
+    pub at: String,
+    /// 公開したときの状態 (公開か限定公開)
+    pub status: Status,
+    /// 予約の時刻に公開できなかった理由。あれば、予約し直すまで実行しない。
+    pub error: Option<String>,
+}
+
+impl Schedule {
+    pub fn new(at: &str, status: Status) -> Self {
+        Schedule { at: at.into(), status, error: None }
+    }
+
+    /// 時刻を過ぎていて、実行してよいか。
+    pub fn is_due(&self, now: DateTime<FixedOffset>) -> bool {
+        self.error.is_none() && parse_date(&self.at).is_some_and(|at| at <= now)
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct PostDocument {
     pub title: String,
@@ -76,6 +99,8 @@ pub struct PostDocument {
     pub categories: Vec<String>,
     pub tags: Vec<String>,
     pub body: String,
+    /// 予約投稿 (ローカルの下書きだけ)
+    pub schedule: Option<Schedule>,
     /// 読み込んだときの前付け。書き出すときはこれに変更を当てる。
     front: DocumentMut,
 }
@@ -93,6 +118,7 @@ impl PartialEq for PostDocument {
             && self.categories == o.categories
             && self.tags == o.tags
             && self.body == o.body
+            && self.schedule == o.schedule
     }
 }
 
@@ -110,6 +136,7 @@ impl PostDocument {
             categories: vec![],
             tags: vec![],
             body: "\n".into(),
+            schedule: None,
             front: DocumentMut::new(),
         }
     }
@@ -163,6 +190,22 @@ impl PostDocument {
                 .collect()
         };
 
+        let info = |key: &str| front.get("vedit").and_then(|t| t.get(key)).and_then(Item::as_str);
+        let schedule = match info("publish_at") {
+            None => None,
+            Some(at) => {
+                if parse_date(at).is_none() {
+                    bail!("[vedit] の publish_at は日時 (例: 2026-12-30T09:00:00+09:00) にしてください");
+                }
+                let status = match info("publish_status") {
+                    None | Some("public") => Status::Public,
+                    Some("unlisted") => Status::Unlisted,
+                    Some(_) => bail!("[vedit] の publish_status は \"public\" か \"unlisted\" にしてください"),
+                };
+                Some(Schedule { at: at.into(), status, error: info("publish_error").map(str::to_string) })
+            }
+        };
+
         Ok(PostDocument {
             title: required("title")?,
             date: required("date")?,
@@ -174,6 +217,7 @@ impl PostDocument {
             categories: terms("categories")?,
             tags: terms("tags")?,
             body: body.to_string(),
+            schedule,
             front,
         })
     }
@@ -218,6 +262,7 @@ impl PostDocument {
     /// 記事にするときに `[vedit]` を外す。
     pub(crate) fn clear_draft_info(&mut self) {
         self.front.remove("vedit");
+        self.schedule = None;
     }
 
     pub fn serialize(&self) -> String {
@@ -242,6 +287,7 @@ impl PostDocument {
         set_str(&mut doc, "description", self.description.as_deref().filter(|s| !s.trim().is_empty()));
         set_terms(&mut doc, "categories", &self.categories);
         set_terms(&mut doc, "tags", &self.tags);
+        set_schedule(&mut doc, self.schedule.as_ref());
 
         let mut front = doc.to_string();
         // 新しく作った前付けは末尾に改行が付くので、区切りの +++ の前の改行と重ねない
@@ -268,6 +314,35 @@ fn set_str(doc: &mut DocumentMut, key: &str, new: Option<&str>) {
     }
 }
 
+fn set_schedule(doc: &mut DocumentMut, schedule: Option<&Schedule>) {
+    let has_table = doc.get("vedit").is_some_and(Item::is_table_like);
+    let Some(s) = schedule else {
+        if has_table {
+            let t = doc["vedit"].as_table_like_mut().unwrap();
+            for key in ["publish_at", "publish_status", "publish_error"] {
+                t.remove(key);
+            }
+        }
+        return;
+    };
+    if !has_table {
+        doc["vedit"] = Item::Table(Table::new());
+    }
+    let t = doc["vedit"].as_table_like_mut().unwrap();
+    let mut put = |key: &str, v: Option<&str>| match v {
+        Some(v) if t.get(key).and_then(Item::as_str) != Some(v) => {
+            t.insert(key, value(v));
+        }
+        None => {
+            t.remove(key);
+        }
+        _ => {}
+    };
+    put("publish_at", Some(&s.at));
+    put("publish_status", Some(if s.status == Status::Unlisted { "unlisted" } else { "public" }));
+    put("publish_error", s.error.as_deref());
+}
+
 fn set_terms(doc: &mut DocumentMut, key: &str, new: &[String]) {
     let current: Option<Vec<&str>> = doc
         .get("taxonomies")
@@ -292,6 +367,28 @@ fn set_terms(doc: &mut DocumentMut, key: &str, new: &[String]) {
 /// sitegen が読める RFC 3339 の形 (例: 2026-12-26T18:00:00+09:00)。
 pub fn now_string() -> String {
     Local::now().format("%Y-%m-%dT%H:%M:%S%:z").to_string()
+}
+
+/// 画面の日時の欄 (2026-12-30T09:00) を、この Mac の時間帯の RFC 3339 にする。
+pub fn from_local_input(v: &str) -> Option<String> {
+    let naive = NaiveDateTime::parse_from_str(v.get(..16)?, "%Y-%m-%dT%H:%M").ok()?;
+    let local = Local.from_local_datetime(&naive).earliest()?;
+    Some(local.format("%Y-%m-%dT%H:%M:%S%:z").to_string())
+}
+
+/// 予約の日時の欄の初めの値 (2026-12-30T09:00)。公開日時が先なら、それ。でなければ 2 時間後の正時。
+pub fn suggest_schedule_input(date: &str) -> String {
+    let now = Local::now();
+    if let Some(d) = parse_date(date).filter(|d| *d > now) {
+        return d.with_timezone(&Local).format("%Y-%m-%dT%H:%M").to_string();
+    }
+    let next = now + chrono::Duration::hours(2);
+    next.format("%Y-%m-%dT%H:00").to_string()
+}
+
+/// 画面で見せる日時 (2026年12月30日 9:00)。
+pub fn display_date_time(s: &str) -> String {
+    parse_date(s).map_or_else(|| s.to_string(), |d| d.format("%Y年%-m月%-d日 %-H:%M").to_string())
 }
 
 pub fn parse_date(s: &str) -> Option<DateTime<FixedOffset>> {
