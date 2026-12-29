@@ -845,7 +845,8 @@ impl Publisher {
         }
     }
 
-    pub fn run_steps(mut self, root: PathBuf, steps: Vec<shell::Step>) {
+    /// 手順を順に実行する。`done` は成否にかかわらず、終わったあとに呼ぶ。
+    pub fn run_steps(mut self, root: PathBuf, steps: Vec<shell::Step>, done: impl FnOnce() + 'static) {
         self.log.set(vec![]);
         let task = spawn(async move {
             let mut failed = None;
@@ -876,6 +877,7 @@ impl Publisher {
                 }
             }
             self.task.set(None);
+            done();
             self.refresh(root).await;
         });
         self.task.set(Some(task));

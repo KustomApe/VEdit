@@ -1294,6 +1294,7 @@ fn PublishSheet() -> Element {
     let dry_run_command = state.dry_run_command();
     // 本番へ出す前に、何をするかをシートの中で見せて確かめる
     let mut confirm = use_signal(|| None::<String>);
+    let root_ask = root.clone();
     let ask = move |_| {
         let mut parts = vec![];
         let mut n_files = n_selected;
@@ -1305,6 +1306,9 @@ fn PublishSheet() -> Element {
             n_files += 1;
         }
         if *p.commit.peek() && n_files > 0 {
+            if shell::thumbnail_command(&root_ask).is_some() {
+                parts.push("サムネイルを作る".into());
+            }
             parts.push(format!("{n_files} 個のファイルをコミット"));
         }
         if *p.push.peek() {
@@ -1331,13 +1335,16 @@ fn PublishSheet() -> Element {
             &p.message.peek(),
             *p.commit.peek(),
             *p.push.peek(),
+            shell::thumbnail_command(&root_run),
             p.deploy.peek().then_some(deploy_command.as_str()),
         );
-        p.run_steps(root_run.clone(), steps);
+        // サムネイルを作ると記事の前付けが書き換わるので、終わったら開いている記事を読み直す
+        // (読み直さないと、次の自動保存で古い前付けを書き戻してしまう)
+        p.run_steps(root_run.clone(), steps, move || state.refresh_from_disk());
     };
     let root_dry = root.clone();
     let dry = move |_| {
-        p.run_steps(root_dry.clone(), vec![shell::Step { title: "転送内容を確認しています".into(), command: dry_run_command.clone() }])
+        p.run_steps(root_dry.clone(), vec![shell::Step { title: "転送内容を確認しています".into(), command: dry_run_command.clone() }], || {})
     };
 
     let log = p.log.read().clone();
