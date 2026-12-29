@@ -24,11 +24,14 @@ cask "vedit" do
         writable_base:  :appdir
   end
 
-  uninstall quit: "com.kustomape.vedit"
+  # 予約投稿のエージェント (アプリを閉じていても公開する) も止める
+  uninstall quit:      "com.kustomape.vedit",
+            launchctl: "com.kustomape.vedit.scheduled"
 
   zap trash: [
     "~/Library/Application Support/com.kustomape.vedit",
     "~/Library/Caches/com.kustomape.vedit",
+    "~/Library/LaunchAgents/com.kustomape.vedit.scheduled.plist",
     "~/Library/Preferences/com.kustomape.vedit.plist",
     "~/Library/Saved Application State/com.kustomape.vedit.savedState",
   ]

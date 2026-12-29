@@ -18,6 +18,14 @@ Command-line arguments override the settings for one run without saving them. Us
 open -n dist/VEdit.app --args --repo /path/to/blog-copy --drafts-dir /tmp/vedit-drafts --deploy-command "echo deploy" --dry-run-command "echo dry"
 ```
 
+To try scheduled publishing without the window, run the binary with `--publish-due` and the same overrides; it publishes the drafts whose time has passed and exits (this is what the launchd agent runs). Point the copy's `origin` at a local bare repository first, or the push goes to GitHub:
+
+```sh
+target/debug/vedit --publish-due --repo /path/to/blog-copy --drafts-dir /tmp/vedit-drafts --deploy-command "echo deploy"
+```
+
+The app installs the agent only when it runs from a `.app` bundle with no overrides.
+
 Create the drafts folder first (VEdit never creates it). Always pass `--drafts-dir` along with `--repo`: without it the run uses your real local drafts, and publishing one moves it into the copy.
 
 ## Architecture

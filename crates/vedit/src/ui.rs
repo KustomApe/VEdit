@@ -13,7 +13,7 @@ use dioxus::desktop::{DesktopContext, LogicalSize, WindowBuilder, use_muda_event
 use dioxus::prelude::*;
 use serde::Deserialize;
 use tokio::sync::{mpsc, watch};
-use vedit_core::post::{Status, display_date, now_string, parse_date};
+use vedit_core::post::{Status, display_date, display_date_time, from_local_input, now_string, parse_date, suggest_schedule_input};
 use vedit_core::repo::{slug_is_valid, suggest_slug};
 use vedit_core::shell::{self, Change};
 use vedit_core::{PostDocument, PostKind, preview};
@@ -25,7 +25,18 @@ pub static ROOTS: OnceLock<SharedRoots> = OnceLock::new();
 #[component]
 pub fn App() -> Element {
     let state = use_context_provider(|| AppState::new(ROOTS.get().cloned().unwrap_or_default()));
-    use_hook(move || state.start());
+    use_hook(move || {
+        state.start();
+        state.sync_agent();
+    });
+
+    // 予約の時刻を過ぎた下書きを公開する (開いている間。閉じている間は launchd のエージェント)
+    use_future(move || async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(20)).await;
+            state.run_scheduled();
+        }
+    });
     let desktop = use_hook(dioxus::desktop::window);
 
     // メニュー
@@ -230,7 +241,11 @@ fn Sidebar() -> Element {
                 saved = format!("{saved}  {}.md", d.id);
             }
             let title = if title.is_empty() { "(タイトルなし)".to_string() } else { title };
-            (Source::Draft(d.id.clone()), d.id.clone(), d.kind, title, saved, error)
+            let scheduled = d.document().ok().and_then(|x| x.schedule).map(|s| match s.error {
+                Some(_) => ("予約投稿に失敗".to_string(), true),
+                None => (format!("予約 {}", parse_date(&s.at).map_or(s.at.clone(), |t| t.format("%-m/%-d %H:%M").to_string())), false),
+            });
+            (Source::Draft(d.id.clone()), d.id.clone(), d.kind, title, saved, error, scheduled)
         })
         .filter(|d| q.is_empty() || d.3.to_lowercase().contains(&q))
         .collect();
@@ -277,7 +292,7 @@ fn Sidebar() -> Element {
                         if q.is_empty() { "公開するまでブログに入らない下書きです。「＋ 新規」で作ると、ここに入ります。" } else { "見つかりません。" }
                     }
                 }
-                for (source, id, kind, title, saved, error) in drafts {
+                for (source, id, kind, title, saved, error, scheduled) in drafts {
                     li {
                         key: "draft-{id}",
                         class: if is_open(&source) { "selected" } else { "" },
@@ -292,6 +307,9 @@ fn Sidebar() -> Element {
                         div { class: "row-meta",
                             span { "{saved}" }
                             if kind == PostKind::Page { span { class: "badge-status", "{kind.label()}" } }
+                            if let Some((label, failed)) = scheduled {
+                                span { class: if failed { "badge-status badge-scheduled failed" } else { "badge-status badge-scheduled" }, "{label}" }
+                            }
                         }
                         if let Some(err) = error { div { class: "row-error", "{err}" } }
                     }
@@ -359,7 +377,29 @@ fn Detail() -> Element {
         section { class: "detail",
             header { class: "toolbar",
                 div { class: "doc-title",
-                    span { class: "title", if has_doc { if title.is_empty() { "(タイトルなし)" } else { "{title}" } } else { "VEdit" } }
+                    if has_doc {
+                        input {
+                            class: "title title-edit",
+                            r#type: "text",
+                            placeholder: "(タイトルなし)",
+                            title: "タイトル (Enter で本文へ)",
+                            spellcheck: "false",
+                            value: "{title}",
+                            oninput: move |e| {
+                                if let Some(d) = state.doc.write().as_mut() {
+                                    d.title = e.value();
+                                }
+                            },
+                            onkeydown: move |e| {
+                                if e.key() == Key::Enter && !e.is_composing() {
+                                    e.prevent_default();
+                                    document::eval("const t = document.getElementById('editor'); if (t) t.focus();");
+                                }
+                            },
+                        }
+                    } else {
+                        span { class: "title", "VEdit" }
+                    }
                     span { class: "subtitle", "{subtitle}" }
                 }
                 div { class: "tools",
@@ -977,7 +1017,23 @@ fn Inspector() -> Element {
             if !slug_is_valid(&doc.slug) { p { class: "warn small", "スラッグに / や空白は使えません" } }
             div { class: "field-label", "状態" }
             if is_draft {
-                p { class: "small status-hint", "ローカルの下書き。まだブログには入っていません。「公開…」を押すと記事になってサイトに出ます。" }
+                if let Some(sch) = doc.schedule.clone() {
+                    div { class: "schedule-box",
+                        p { class: "small",
+                            strong { "予約投稿" }
+                            " {display_date_time(&sch.at)} に{sch.status.label()}します。"
+                        }
+                        if let Some(err) = &sch.error {
+                            p { class: "warn small", "予約の時刻に公開できませんでした: {err}" }
+                            p { class: "muted small", "直してから「公開…」でもう一度予約してください。" }
+                        } else {
+                            p { class: "muted small", "時刻になると、下書きを記事にしてコミット → push → サーバーへ転送します。Mac がスリープ中なら、起きたときに公開します。" }
+                        }
+                        button { onclick: move |_| state.cancel_schedule(), "予約を取り消す" }
+                    }
+                } else {
+                    p { class: "small status-hint", "ローカルの下書き。まだブログには入っていません。「公開…」を押すと記事になってサイトに出ます (日時を指定して予約もできます)。" }
+                }
             } else {
                 div { class: "segmented status-picker",
                     for st in Status::ALL {
@@ -1002,13 +1058,22 @@ fn Inspector() -> Element {
                         let v = e.value();
                         let off = offset.clone();
                         if v.len() >= 16 {
-                            edit(Box::new(move |d| d.date = format!("{}:00{off}", &v[..16])));
+                            edit(Box::new(move |d| {
+                                d.date = format!("{}:00{off}", &v[..16]);
+                                // 予約していれば、予約の時刻も合わせる
+                                if let Some(s) = d.schedule.as_mut() {
+                                    s.at = d.date.clone();
+                                    s.error = None;
+                                }
+                            }));
                         }
                     },
                 }
             }
-            button { onclick: move |_| edit(Box::new(|d| d.date = now_string())), "公開日時を今にする" }
-            if is_draft {
+            if doc.schedule.is_none() {
+                button { onclick: move |_| edit(Box::new(|d| d.date = now_string())), "公開日時を今にする" }
+            }
+            if is_draft && doc.schedule.is_none() {
                 p { class: "muted small", "変えなければ、公開したときの日時になります。" }
             }
             if let Some(u) = doc.updated.as_ref().filter(|u| !u.is_empty()) {
@@ -1263,6 +1328,19 @@ fn PublishSheet() -> Element {
     let mut include_draft = use_signal(|| true);
     let mut draft_status = use_signal(|| Status::Public);
     let title = state.doc.peek().as_ref().map(|d| d.title.clone()).unwrap_or_default();
+    // 日時を指定して予約する (下書きだけ)
+    let mut later = use_signal(|| false);
+    let mut schedule_at = use_signal(|| suggest_schedule_input(&state.doc.peek().as_ref().map(|d| d.date.clone()).unwrap_or_default()));
+    let scheduling = has_draft && include_draft() && later();
+    let reserve = move |_| {
+        let Some(at) = from_local_input(&schedule_at()) else {
+            state.error.set(Some("予約の日時を入れてください。".into()));
+            return;
+        };
+        if state.schedule_open_draft(&at, draft_status()) {
+            state.modal.set(Modal::None);
+        }
+    };
 
     let p = use_hook(|| Publisher {
         changes: Signal::new(vec![]),
@@ -1377,6 +1455,27 @@ fn PublishSheet() -> Element {
                                 }
                             }
                             p { class: "muted small status-hint", "{draft_status().hint()}" }
+                            div { class: "segmented status-picker",
+                                button { class: if !later() { "on" } else { "" }, disabled: running, onclick: move |_| { later.set(false); confirm.set(None); }, "今すぐ公開" }
+                                button { class: if later() { "on" } else { "" }, disabled: running, onclick: move |_| { later.set(true); confirm.set(None); }, "日時を指定して予約" }
+                            }
+                            if later() {
+                                label { "公開する日時"
+                                    input { r#type: "datetime-local", value: "{schedule_at}", oninput: move |e| schedule_at.set(e.value()) }
+                                }
+                                p { class: "muted small",
+                                    "その時刻になると、下書きを記事にしてコミット → "
+                                    if state.settings.read().push_on_publish { "push → " }
+                                    "サーバーへ転送 ({deploy_command_label(&state)}) します。記事の公開日時も予約の日時になります。"
+                                }
+                                p { class: "muted small",
+                                    if state.settings.read().scheduled_in_background {
+                                        "VEdit を閉じていても公開します。Mac がスリープ中なら、起きたときに公開します。"
+                                    } else {
+                                        "VEdit を開いているあいだに公開します (設定でアプリを閉じていても公開するようにできます)。"
+                                    }
+                                }
+                            }
                         }
                     }
                 }
@@ -1386,6 +1485,13 @@ fn PublishSheet() -> Element {
                     Some(Status::Unlisted) => rsx! { p { class: "muted", "開いている記事は限定公開です。URL を知っている人だけが読めて、一覧・フィード・検索には載りません。" } },
                     _ => rsx! {},
                 }
+                if scheduling {
+                div { class: "sheet-buttons",
+                    div { class: "status" }
+                    button { onclick: move |_| state.modal.set(Modal::None), "閉じる" }
+                    button { class: "primary", onclick: reserve, "予約する" }
+                }
+                } else {
                 fieldset {
                     legend { "変更したファイル (content/ と static/)" }
                     if changes.is_empty() {
@@ -1453,6 +1559,7 @@ fn PublishSheet() -> Element {
                         button { onclick: move |_| state.modal.set(Modal::None), "閉じる" }
                     }
                     button { class: "primary", disabled: running || nothing, onclick: ask, "公開する…" }
+                }
                 }
                 }
             }
@@ -1544,6 +1651,18 @@ fn SettingsSheet() -> Element {
                     input { r#type: "checkbox", checked: s.pull_on_start, onchange: move |e| update(Box::new(move |s| s.pull_on_start = e.checked())) }
                     "起動したときに GitHub から取り込む (git pull)"
                 }
+                label { class: "check",
+                    input {
+                        r#type: "checkbox",
+                        checked: s.scheduled_in_background,
+                        onchange: move |e| {
+                            update(Box::new(move |s| s.scheduled_in_background = e.checked()));
+                            state.sync_agent();
+                        },
+                    }
+                    "アプリを閉じていても予約投稿を公開する"
+                }
+                p { class: "muted small", "予約した下書きがあるあいだ、1 分ごとに確かめます (ログイン中で Mac が起きているとき)。オフにすると、VEdit を開いているときだけ公開します。" }
                 p { class: "muted small", "コマンドはブログのフォルダで、ログインシェル (zsh -l) から実行します。" }
                 div { class: "sheet-buttons",
                     button { class: "primary", onclick: move |_| state.modal.set(Modal::None), "閉じる" }

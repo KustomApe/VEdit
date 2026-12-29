@@ -156,11 +156,15 @@ pub const THUMBNAIL_DIR: &str = "static/uploads/thumbnails";
 
 /// サムネイルを作るコマンド。ブログの Makefile に `thumbnails` があり、置き場所もあるときだけ返す。
 /// `make deploy` も作るが、それではコミットのあとになり、作った画像と記事の `thumbnail` が Git に入らない。
+/// 作れなくても公開は止めない (予約投稿では、記事にしたあとで止まると、次の回にも拾われずに残ってしまう)。
+/// その場合は `make deploy` がもう一度作る。
 pub fn thumbnail_command(root: &Path) -> Option<&'static str> {
     let makefile = std::fs::read_to_string(root.join("Makefile")).ok()?;
     let has_target = makefile.lines().any(|l| l.starts_with("thumbnails:"));
-    (has_target && root.join(THUMBNAIL_DIR).is_dir()).then_some("make thumbnails")
+    (has_target && root.join(THUMBNAIL_DIR).is_dir()).then_some(THUMBNAIL_COMMAND)
 }
+
+const THUMBNAIL_COMMAND: &str = "make thumbnails || echo '⚠︎ サムネイルを作れませんでした。転送のときにもう一度作ります'";
 
 /// 公開の手順: (サムネイルを作る →) 選んだファイルをコミット → push → 転送。
 /// `thumbnails` を渡すと、コミットの前に実行し、作った画像 (THUMBNAIL_DIR) もコミットに含める。
