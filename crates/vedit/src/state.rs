@@ -780,6 +780,8 @@ impl AppState {
                         if report.step_error.is_some() || !report.failed.is_empty() {
                             self.error.set(Some(format!("{title}。{}", body.replace('\n', " "))));
                         } else {
+                            // ツールバーは「保存しました」を先に出すので、公開したことが見えるように消す
+                            self.last_saved.set(None);
                             self.sync_note.set(Some(body.replace('\n', " ")));
                         }
                     }
