@@ -96,7 +96,7 @@ pub async fn run_due(repo: &Repo, store: &DraftStore, opts: &Options, mut log: i
         [(title, _)] => format!("予約投稿: 記事「{title}」を公開"),
         list => format!("予約投稿: {} 件の記事を公開", list.len()),
     };
-    for step in shell::publish_steps(&paths, &message, true, opts.push, opts.deploy.as_deref()) {
+    for step in shell::publish_steps(&paths, &message, true, opts.push, shell::thumbnail_command(&repo.root), opts.deploy.as_deref()) {
         log(format!("$ {}", step.command));
         let r = shell::run(&step.command, &repo.root, &mut log).await;
         let failed = match r {

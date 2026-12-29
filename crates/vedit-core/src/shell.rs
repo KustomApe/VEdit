@@ -151,10 +151,40 @@ pub struct Step {
     pub command: String,
 }
 
-/// 公開の手順: 選んだファイルをコミット → push → 転送。
-pub fn publish_steps(paths: &[String], message: &str, commit: bool, push: bool, deploy: Option<&str>) -> Vec<Step> {
+/// ブログが自動で作るサムネイルの置き場所 (eisukenakanishi.com の design/thumbnail/make.py)。
+pub const THUMBNAIL_DIR: &str = "static/uploads/thumbnails";
+
+/// サムネイルを作るコマンド。ブログの Makefile に `thumbnails` があり、置き場所もあるときだけ返す。
+/// `make deploy` も作るが、それではコミットのあとになり、作った画像と記事の `thumbnail` が Git に入らない。
+/// 作れなくても公開は止めない (予約投稿では、記事にしたあとで止まると、次の回にも拾われずに残ってしまう)。
+/// その場合は `make deploy` がもう一度作る。
+pub fn thumbnail_command(root: &Path) -> Option<&'static str> {
+    let makefile = std::fs::read_to_string(root.join("Makefile")).ok()?;
+    let has_target = makefile.lines().any(|l| l.starts_with("thumbnails:"));
+    (has_target && root.join(THUMBNAIL_DIR).is_dir()).then_some(THUMBNAIL_COMMAND)
+}
+
+const THUMBNAIL_COMMAND: &str = "make thumbnails || echo '⚠︎ サムネイルを作れませんでした。転送のときにもう一度作ります'";
+
+/// 公開の手順: (サムネイルを作る →) 選んだファイルをコミット → push → 転送。
+/// `thumbnails` を渡すと、コミットの前に実行し、作った画像 (THUMBNAIL_DIR) もコミットに含める。
+pub fn publish_steps(
+    paths: &[String],
+    message: &str,
+    commit: bool,
+    push: bool,
+    thumbnails: Option<&str>,
+    deploy: Option<&str>,
+) -> Vec<Step> {
     let mut steps = vec![];
     if commit && !paths.is_empty() {
+        let mut paths = paths.to_vec();
+        if let Some(cmd) = thumbnails {
+            steps.push(Step { title: "サムネイルを作っています".into(), command: cmd.into() });
+            if !paths.iter().any(|p| p == THUMBNAIL_DIR) {
+                paths.push(THUMBNAIL_DIR.into());
+            }
+        }
         let quoted: Vec<String> = paths.iter().map(|p| shell_quote(p)).collect();
         let quoted = quoted.join(" ");
         let msg = if message.trim().is_empty() { "記事を更新" } else { message };

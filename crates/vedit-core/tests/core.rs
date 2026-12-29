@@ -217,7 +217,7 @@ async fn publish_commits_only_selected_files() {
     assert_eq!(changed, ["content/posts/a.md", "content/posts/日本語の記事.md", "static/images/2026/12/x.png"]);
 
     let paths = vec!["content/posts/日本語の記事.md".to_string(), "static/images/2026/12/x.png".to_string()];
-    for s in shell::publish_steps(&paths, "記事「it's」を更新", true, true, Some("echo ok > deployed.txt")) {
+    for s in shell::publish_steps(&paths, "記事「it's」を更新", true, true, None, Some("echo ok > deployed.txt")) {
         let r = shell::run(&s.command, &work, |_| {}).await.unwrap();
         assert!(r.ok(), "{}\n{}", s.command, r.output);
     }
@@ -552,6 +552,50 @@ fn trash_removes_only_that_draft() {
     store.create(&r, PostKind::Post, "残す", "keep").unwrap();
     store.trash(&a.id).unwrap();
     assert_eq!(store.list().unwrap().len(), 1);
+}
+
+/// ブログにサムネイルの仕組みがあれば、コミットの前に作り、作った画像と書き換わった記事もコミットに入れる。
+#[tokio::test]
+async fn publish_makes_thumbnails_before_commit() {
+    let t = tempfile::tempdir().unwrap();
+    let work = t.path().join("work");
+    fs::create_dir_all(work.join("content/posts")).unwrap();
+    fs::create_dir_all(work.join(shell::THUMBNAIL_DIR)).unwrap();
+    let setup = "git init -q -b main && git config user.email t@example.com && git config user.name t \
+         && touch static/uploads/thumbnails/.keep && git add -A && git commit -qm init";
+    assert!(shell::run(setup, &work, |_| {}).await.unwrap().ok());
+    // Makefile に thumbnails が無ければ作らない
+    assert_eq!(shell::thumbnail_command(&work), None);
+    fs::write(
+        work.join("Makefile"),
+        "thumbnails:\n\techo jpg > static/uploads/thumbnails/a.jpg && echo 'thumbnail = \"/uploads/thumbnails/a.jpg\"' >> content/posts/a.md\n",
+    )
+    .unwrap();
+    let cmd = shell::thumbnail_command(&work);
+    assert!(cmd.is_some_and(|c| c.starts_with("make thumbnails")), "{cmd:?}");
+
+    fs::write(work.join("content/posts/a.md"), "title\n").unwrap();
+    let paths = vec!["content/posts/a.md".to_string()];
+    let steps = shell::publish_steps(&paths, "記事「a」を公開", true, false, cmd, None);
+    assert_eq!(steps.len(), 2);
+    for s in steps {
+        let r = shell::run(&s.command, &work, |_| {}).await.unwrap();
+        assert!(r.ok(), "{}\n{}", s.command, r.output);
+    }
+    let log = shell::run("git log -1 --name-only --format=%s", &work, |_| {}).await.unwrap();
+    assert!(log.output.contains("content/posts/a.md") && log.output.contains("static/uploads/thumbnails/a.jpg"), "{}", log.output);
+    let posted = shell::run("git show HEAD:content/posts/a.md", &work, |_| {}).await.unwrap();
+    assert!(posted.output.contains("thumbnail = "), "{}", posted.output);
+
+    // 作れなくても、コミットは続ける
+    fs::write(work.join("Makefile"), "thumbnails:\n\texit 1\n").unwrap();
+    fs::write(work.join("content/posts/a.md"), "title 2\n").unwrap();
+    for s in shell::publish_steps(&paths, "記事「a」を更新", true, false, shell::thumbnail_command(&work), None) {
+        let r = shell::run(&s.command, &work, |_| {}).await.unwrap();
+        assert!(r.ok(), "{}\n{}", s.command, r.output);
+    }
+    let log = shell::run("git log -1 --format=%s", &work, |_| {}).await.unwrap();
+    assert!(log.output.contains("記事「a」を更新"), "{}", log.output);
 }
 
 #[test]
