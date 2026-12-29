@@ -1,5 +1,6 @@
 //! VEdit: eisukenakanishi.com のブログを書いて、そのまま公開する Mac アプリ。
 
+mod scheduled;
 mod state;
 mod ui;
 
@@ -21,6 +22,10 @@ pub const STYLE: &str = include_str!("style.css");
 pub const BRIDGE_JS: &str = include_str!("bridge.js");
 
 fn main() {
+    // launchd から起動したとき: 予約投稿だけをして、ウインドウは出さない
+    if std::env::args().any(|a| a == "--publish-due") {
+        std::process::exit(scheduled::run_headless());
+    }
     let roots: SharedRoots = Arc::new(Mutex::new(ProtocolRoots::default()));
     let proto_roots = roots.clone();
     ui::ROOTS.set(roots).ok();

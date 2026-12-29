@@ -10,7 +10,10 @@ use dioxus::prelude::*;
 use serde::{Deserialize, Serialize};
 use vedit_core::post::now_string;
 use vedit_core::shell::{self, Change, PullOutcome, shell_quote};
-use vedit_core::post::Status;
+use vedit_core::post::{Schedule, Status, parse_date};
+use vedit_core::schedule;
+
+use crate::scheduled;
 use vedit_core::{DraftStore, LocalDraft, PostDocument, PostKind, PostSummary, Repo, Saved, drafts};
 
 // MARK: - 設定
@@ -33,6 +36,8 @@ pub struct Settings {
     /// 本文の欄とプレビューを並べたときの、本文の欄の幅の割合 (0〜1)
     pub editor_ratio: f64,
     pub show_inspector: bool,
+    /// アプリを閉じていても予約投稿を実行する (launchd のエージェントを入れる)
+    pub scheduled_in_background: bool,
 }
 
 impl Settings {
@@ -58,6 +63,7 @@ impl Default for Settings {
             preview_window: false,
             editor_ratio: 0.5,
             show_inspector: true,
+            scheduled_in_background: true,
         }
     }
 }
@@ -75,7 +81,7 @@ pub fn support_dir() -> PathBuf {
     PathBuf::from(std::env::var("HOME").unwrap_or_default()).join("Library/Application Support/com.kustomape.vedit")
 }
 
-fn default_drafts_dir() -> PathBuf {
+pub fn default_drafts_dir() -> PathBuf {
     support_dir().join("drafts")
 }
 
@@ -231,6 +237,9 @@ pub struct AppState {
     build_again: Signal<bool>,
     edit_generation: Signal<u64>,
     pub roots: Signal<SharedRoots>,
+    scheduled_running: Signal<bool>,
+    /// 最後に出した予約投稿のエラー (同じものを 1 分ごとに出さないため)
+    last_schedule_error: Signal<Option<String>>,
 }
 
 impl AppState {
@@ -261,6 +270,8 @@ impl AppState {
             build_again: Signal::new(false),
             edit_generation: Signal::new(0),
             roots: Signal::new(roots),
+            scheduled_running: Signal::new(false),
+            last_schedule_error: Signal::new(None),
         };
         s.roots.peek().lock().unwrap().out_dir = Some(Self::preview_out_dir());
         s
@@ -686,6 +697,108 @@ impl AppState {
                 None
             }
         }
+    }
+
+    // MARK: 予約投稿
+
+    /// 開いている下書きを、`at` (RFC 3339) に `status` で公開するよう予約する。公開日時も `at` にする。
+    pub fn schedule_open_draft(mut self, at: &str, status: Status) -> bool {
+        let now = parse_date(&now_string());
+        if parse_date(at).is_none_or(|t| Some(t) <= now) {
+            self.error.set(Some("予約の日時は、いまより後にしてください。".into()));
+            return false;
+        }
+        // 公開できる下書きか (タイトル・スラッグの重なり) を、いま確かめておく
+        if !self.can_publish_draft(status) {
+            return false;
+        }
+        let Some(mut doc) = self.doc.peek().clone() else { return false };
+        doc.date = at.to_string();
+        doc.schedule = Some(Schedule::new(at, status));
+        self.doc.set(Some(doc));
+        self.save();
+        if self.is_dirty() {
+            return false;
+        }
+        self.sync_agent();
+        true
+    }
+
+    /// 開いている下書きの予約を取り消す (公開日時はそのまま)。
+    pub fn cancel_schedule(mut self) {
+        let Some(mut doc) = self.doc.peek().clone() else { return };
+        doc.schedule = None;
+        self.doc.set(Some(doc));
+        self.save();
+    }
+
+    /// 設定に合わせて、アプリを閉じていても予約投稿をするエージェントを入れる・外す。
+    /// 入れるのは、予約した下書きがあるときだけ。
+    pub fn sync_agent(mut self) {
+        if !self.settings.peek().scheduled_in_background {
+            scheduled::remove_agent();
+            return;
+        }
+        if !scheduled::agent_allowed(&self.overrides.peek()) {
+            return;
+        }
+        let any = self.drafts.peek().iter().any(|d| d.document().is_ok_and(|x| x.schedule.is_some_and(|s| s.error.is_none())));
+        if any && let Err(e) = scheduled::install_agent() {
+            self.error.set(Some(format!("{e:#}")));
+        }
+    }
+
+    /// 予約の時刻を過ぎた下書きを公開する (開いている間、1 分ごとに呼ぶ)。
+    pub fn run_scheduled(mut self) {
+        if *self.scheduled_running.peek() || *self.modal.peek() == Modal::Publish {
+            return;
+        }
+        let Some(repo) = self.repo.peek().clone() else { return };
+        let store = self.draft_store();
+        if !store.dir.is_dir() || !schedule::has_due(&store).unwrap_or(false) {
+            return;
+        }
+        // 書きかけを先に保存して、保存した内容で公開する
+        if self.open.peek().as_ref().is_some_and(|o| o.is_draft()) && !self.save_if_needed() {
+            return;
+        }
+        let opts = schedule::Options {
+            push: self.settings.peek().push_on_publish,
+            deploy: Some(self.deploy_command()),
+            lock: scheduled::lock_path(),
+        };
+        self.scheduled_running.set(true);
+        self.sync_note.set(Some("予約投稿を公開しています…".into()));
+        spawn_forever(async move {
+            let result = schedule::run_due(&repo, &store, &opts, |l| scheduled::log(&l)).await;
+            self.scheduled_running.set(false);
+            self.sync_note.set(None);
+            match result {
+                Ok(report) => {
+                    if let Some((title, body)) = scheduled::summary(&report) {
+                        scheduled::notify(&title, &body);
+                        if report.step_error.is_some() || !report.failed.is_empty() {
+                            self.error.set(Some(format!("{title}。{}", body.replace('\n', " "))));
+                        } else {
+                            self.sync_note.set(Some(body.replace('\n', " ")));
+                        }
+                    }
+                    self.last_schedule_error.set(None);
+                    if !report.is_empty() {
+                        self.refresh_from_disk();
+                        self.reload_terms();
+                    }
+                }
+                Err(e) => {
+                    let why = format!("予約投稿を待っています: {e:#}");
+                    scheduled::log(&why);
+                    if self.last_schedule_error.peek().as_deref() != Some(why.as_str()) {
+                        self.error.set(Some(why.clone()));
+                        self.last_schedule_error.set(Some(why));
+                    }
+                }
+            }
+        });
     }
 
     /// 開いている記事をゴミ箱に移す。書きかけの変更は保存しない。
