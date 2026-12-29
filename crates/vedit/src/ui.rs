@@ -243,7 +243,11 @@ fn Sidebar() -> Element {
             let title = if title.is_empty() { "(タイトルなし)".to_string() } else { title };
             let scheduled = d.document().ok().and_then(|x| x.schedule).map(|s| match s.error {
                 Some(_) => ("予約投稿に失敗".to_string(), true),
-                None => (format!("予約 {}", parse_date(&s.at).map_or(s.at.clone(), |t| t.format("%-m/%-d %H:%M").to_string())), false),
+                // 今年でなければ年も出す
+                None => (format!("予約 {}", parse_date(&s.at).map_or(s.at.clone(), |t| {
+                    let fmt = if now_string().starts_with(&t.format("%Y").to_string()) { "%-m/%-d %H:%M" } else { "%Y/%-m/%-d %H:%M" };
+                    t.format(fmt).to_string()
+                })), false),
             });
             (Source::Draft(d.id.clone()), d.id.clone(), d.kind, title, saved, error, scheduled)
         })
@@ -1021,7 +1025,11 @@ fn Inspector() -> Element {
                     div { class: "schedule-box",
                         p { class: "small",
                             strong { "予約投稿" }
-                            " {display_date_time(&sch.at)} に{sch.status.label()}します。"
+                            if sch.error.is_some() {
+                                " {display_date_time(&sch.at)} に{sch.status.label()}する予定でした。"
+                            } else {
+                                " {display_date_time(&sch.at)} に{sch.status.label()}します。"
+                            }
                         }
                         if let Some(err) = &sch.error {
                             p { class: "warn small", "予約の時刻に公開できませんでした: {err}" }
