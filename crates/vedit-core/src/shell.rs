@@ -58,16 +58,46 @@ pub async fn run(command: &str, dir: &Path, mut on_line: impl FnMut(String)) -> 
     Ok(ShellOutput { status: status.code().unwrap_or(-1), output })
 }
 
+/// 出力を最後まで読み、1 行ずつ送る。
+/// UTF-8 でない行があっても読むのをやめない。やめるとパイプが閉じて、書いている側
+/// (macOS の rsync は日本語のファイル名を `\#ooo` で一部だけエスケープして出す) が途中で止まる。
 fn forward(r: Option<impl AsyncRead + Unpin + Send + 'static>, tx: mpsc::UnboundedSender<String>) {
     let Some(r) = r else { return };
     tokio::spawn(async move {
-        let mut lines = BufReader::new(r).lines();
-        while let Ok(Some(l)) = lines.next_line().await {
-            if tx.send(l).is_err() {
-                break;
+        let mut reader = BufReader::new(r);
+        let mut buf = vec![];
+        let mut receiver_alive = true;
+        loop {
+            buf.clear();
+            match reader.read_until(b'\n', &mut buf).await {
+                Ok(0) | Err(_) => break,
+                Ok(_) => {}
+            }
+            // 受け取る側がいなくなっても、プロセスが止まらないように読み捨て続ける
+            if receiver_alive && tx.send(decode_line(&buf)).is_err() {
+                receiver_alive = false;
             }
         }
     });
+}
+
+/// 出力の 1 行を文字列にする。末尾の改行を外し、rsync の `\#ooo` (8 進数のバイト) を元に戻す。
+/// UTF-8 として読めないところは � にする。
+pub fn decode_line(line: &[u8]) -> String {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    let line = line.strip_suffix(b"\r").unwrap_or(line);
+    let mut bytes = Vec::with_capacity(line.len());
+    let mut i = 0;
+    while i < line.len() {
+        if let [b'\\', b'#', a @ b'0'..=b'3', b @ b'0'..=b'7', c @ b'0'..=b'7', ..] = line[i..] {
+            bytes.push((a - b'0') << 6 | (b - b'0') << 3 | (c - b'0'));
+            i += 5;
+        } else {
+            bytes.push(line[i]);
+            i += 1;
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
 }
 
 /// シェルに渡す文字列を単一引用符で囲む。
