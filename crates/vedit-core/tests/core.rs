@@ -167,6 +167,28 @@ async fn shell_runs() {
     assert!(lines.contains(&"hi".to_string()) && lines.contains(&"err".to_string()));
 }
 
+/// UTF-8 でない行 (macOS の rsync が出す日本語のファイル名) のあとも読み続け、
+/// コマンドを途中で止めない。止めると転送が半分で終わり、終了コードが 0 でなくなる。
+#[tokio::test]
+async fn shell_keeps_reading_after_non_utf8_output() {
+    let mut lines = vec![];
+    // 観察 = e8 a6 b3 e5 af 9f を、rsync のように一部だけ \#ooo にしたもの。そのあと pipe の容量を超えるほど出す
+    let cmd = r"printf 'category/\xe8\xa6\xb3\#345\xaf\#237/\n\xff\n'; yes line | head -n 50000; echo done";
+    let r = shell::run(cmd, std::path::Path::new("/tmp"), |l| lines.push(l)).await.unwrap();
+    assert!(r.ok(), "status {}", r.status);
+    assert_eq!(lines[0], "category/観察/");
+    assert_eq!(lines[1], "\u{fffd}");
+    assert_eq!(lines.last().map(String::as_str), Some("done"));
+    assert_eq!(lines.len(), 50003);
+}
+
+#[test]
+fn decode_line_unescapes_rsync_octal() {
+    assert_eq!(shell::decode_line(b"a\\#343\\#201\\#202b\r\n"), "aあb");
+    // 8 進数でないものはそのまま
+    assert_eq!(shell::decode_line(b"x\\#9z\\#4000"), "x\\#9z\\#4000");
+}
+
 /// 一時的なリポジトリと push 先で、公開の手順を実際に動かす。
 #[tokio::test]
 async fn publish_commits_only_selected_files() {
